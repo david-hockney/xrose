@@ -19,6 +19,48 @@ pub struct CoexistencePlan {
     pub active: bool,
     pub routes: Vec<MeshRoute>,
     pub dns: Vec<MeshDns>,
+    /// Dedicated helper executable path bypassed to `direct` on proxy TUN inbounds
+    /// so mesh worker transport (STUN, P2P, relays, exit-gateway lookups) never loops
+    /// through proxy outbounds or FakeIP DNS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_process: Option<String>,
+}
+
+/// Returns the helper binary path for proxy-TUN direct bypass only when it is a
+/// dedicated executable distinct from the current GUI/CLI binary (such as
+/// `xrose-helper.exe` on Windows), avoiding unintended bypass of GUI traffic on
+/// platforms where the helper shares the main executable.
+pub fn dedicated_transport_process(
+    helper: Option<&str>,
+    current: Option<&std::path::Path>,
+) -> Option<String> {
+    let helper = helper?.trim();
+    if helper.is_empty() || helper.chars().any(char::is_control) {
+        return None;
+    }
+    let helper_path = std::path::Path::new(helper);
+    if !helper_path.is_absolute() {
+        return None;
+    }
+    if let Some(current) = current {
+        let same = match (helper_path.canonicalize(), current.canonicalize()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => {
+                #[cfg(windows)]
+                {
+                    helper.eq_ignore_ascii_case(&current.to_string_lossy())
+                }
+                #[cfg(not(windows))]
+                {
+                    helper_path == current
+                }
+            }
+        };
+        if same {
+            return None;
+        }
+    }
+    Some(helper.to_owned())
 }
 
 pub fn safe_network(value: &str) -> Result<IpNet> {
@@ -237,5 +279,33 @@ mod tests {
             .routes
             .extend(["100.80.1.2/32".into(), "100.90.1.3/32".into()]);
         assert_eq!(plan(&[network], &[]).unwrap(), original);
+    }
+
+    #[test]
+    fn dedicated_transport_process_only_accepts_distinct_absolute_helper_binary() {
+        #[cfg(windows)]
+        let (helper, gui) = (
+            r"C:\Xrose\helper\xrose-helper.exe",
+            r"C:\Xrose\xrose-app.exe",
+        );
+        #[cfg(not(windows))]
+        let (helper, gui) = ("/opt/xrose/xrose-helper", "/opt/xrose/xrose-app");
+
+        assert_eq!(
+            dedicated_transport_process(Some(helper), Some(std::path::Path::new(gui))),
+            Some(helper.to_owned())
+        );
+        assert_eq!(
+            dedicated_transport_process(Some(gui), Some(std::path::Path::new(gui))),
+            None
+        );
+        assert_eq!(
+            dedicated_transport_process(Some("xrose-helper.exe"), Some(std::path::Path::new(gui))),
+            None
+        );
+        assert_eq!(
+            dedicated_transport_process(Some(""), Some(std::path::Path::new(gui))),
+            None
+        );
     }
 }

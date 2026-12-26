@@ -814,6 +814,35 @@ fn route_v6(route: &easytier::proto::api::instance::Route) -> Option<std::net::I
         .filter(|addr| !addr.is_unspecified())
 }
 
+fn select_exit_peer_id(
+    routes: &[easytier::proto::api::instance::Route],
+    peer_info_map: &std::collections::HashMap<u32, easytier::proto::api::instance::PeerInfo>,
+    my_peer_id: u32,
+    exit_node: &str,
+) -> Option<u32> {
+    let target = exit_node.trim().parse::<std::net::IpAddr>().ok()?;
+    routes
+        .iter()
+        .filter(|r| {
+            r.cost > 0
+                && r.peer_id != my_peer_id
+                && (route_v4(r).map(std::net::IpAddr::V4) == Some(target)
+                    || route_v6(r).map(std::net::IpAddr::V6) == Some(target))
+        })
+        .min_by_key(|r| {
+            let next_hop_id = if r.cost <= 1 || r.next_hop_peer_id == 0 {
+                r.peer_id
+            } else {
+                r.next_hop_peer_id
+            };
+            let has_open_conn = peer_info_map
+                .get(&next_hop_id)
+                .is_some_and(|info| info.conns.iter().any(|c| !c.is_closed));
+            (!has_open_conn, r.cost, r.peer_id)
+        })
+        .map(|r| r.peer_id)
+}
+
 fn spawn_instance_observer(
     instance: &NativeCoreInstance,
     observation: Arc<parking_lot::Mutex<StartupObservation>>,
@@ -947,17 +976,52 @@ impl Backend {
                 );
             }
             if result.profile.outbound_port != 0 {
-                result.gateway = Some(
-                    super::easytier_gateway::Gateway::start(
-                        instance.peer_manager().clone(),
-                        v4_inet.and_then(to_v4_net),
-                        v6_inet.and_then(to_v6_net),
-                        result.profile.outbound_port,
-                        result.profile.outbound_secret.clone(),
-                        super::easytier_gateway::GatewayRoute::SelectedExit,
-                    )
-                    .await?,
-                );
+                let gateway = super::easytier_gateway::Gateway::start(
+                    instance.peer_manager().clone(),
+                    v4_inet.and_then(to_v4_net),
+                    v6_inet.and_then(to_v6_net),
+                    result.profile.outbound_port,
+                    result.profile.outbound_secret.clone(),
+                    super::easytier_gateway::GatewayRoute::SelectedExit,
+                )
+                .await?;
+                gateway.set_latency_first(result.profile.easytier.latency_first);
+                let routes: Vec<easytier::proto::api::instance::Route> = instance
+                    .route_snapshots()
+                    .await
+                    .into_iter()
+                    .map(Into::into)
+                    .collect();
+                let peer_info_map: std::collections::HashMap<
+                    u32,
+                    easytier::proto::api::instance::PeerInfo,
+                > = instance
+                    .peer_snapshots()
+                    .await
+                    .into_iter()
+                    .map(|s| {
+                        (
+                            s.peer_id,
+                            easytier::proto::api::instance::PeerInfo {
+                                peer_id: s.peer_id,
+                                default_conn_id: s.default_conn_id.map(Into::into),
+                                directly_connected_conns: s
+                                    .directly_connected_conns
+                                    .into_iter()
+                                    .map(Into::into)
+                                    .collect(),
+                                conns: s.conns.into_iter().map(Into::into).collect(),
+                            },
+                        )
+                    })
+                    .collect();
+                gateway.set_exit_peer(select_exit_peer_id(
+                    &routes,
+                    &peer_info_map,
+                    instance.peer_manager().my_peer_id(),
+                    &result.profile.exit_node,
+                ));
+                result.gateway = Some(gateway);
             }
             let rules = result.profile.port_forwards.clone();
             result.set_forwards(&rules).await?;
@@ -1584,16 +1648,13 @@ impl Backend {
             .collect();
         state.local_nat_type = normalize_nat_type(node.stun_info.udp_nat_type);
         if let Some(gateway) = &self.gateway {
-            let target = self.profile.exit_node.parse::<std::net::IpAddr>().ok();
-            let selected = routes.iter().find(|r| {
-                r.cost > 0
-                    && r.peer_id != manager.my_peer_id()
-                    && target.is_some_and(|ip| {
-                        route_v4(r).map(std::net::IpAddr::V4) == Some(ip)
-                            || route_v6(r).map(std::net::IpAddr::V6) == Some(ip)
-                    })
-            });
-            gateway.set_exit_peer(selected.map(|r| r.peer_id));
+            gateway.set_latency_first(latency_first);
+            gateway.set_exit_peer(select_exit_peer_id(
+                &routes,
+                &peer_info_map,
+                manager.my_peer_id(),
+                &self.profile.exit_node,
+            ));
         }
         state.peers = routes
             .iter()
@@ -2455,5 +2516,83 @@ mod tests {
         );
         assert_eq!(obs.interface, "utun142");
         assert!(!obs.tun_failed);
+    }
+
+    #[test]
+    fn select_exit_peer_prefers_lowest_cost_and_active_connection_over_stale_route() {
+        use easytier::proto::api::instance::{PeerConnInfo, PeerInfo, Route};
+        use easytier::proto::common::Ipv4Inet;
+
+        let make_route = |peer_id: u32, cost: i32, ip: std::net::Ipv4Addr| Route {
+            peer_id,
+            cost,
+            ipv4_addr: Some(Ipv4Inet {
+                address: Some(ip.into()),
+                network_length: 24,
+            }),
+            ..Default::default()
+        };
+        let target_ip: std::net::Ipv4Addr = "192.0.2.8".parse().unwrap();
+        let mut relayed_live = make_route(100, 2, target_ip);
+        relayed_live.next_hop_peer_id = 50;
+        let routes = vec![
+            relayed_live,
+            make_route(200, 1, target_ip),
+            make_route(300, 1, target_ip),
+            make_route(999, 1, "192.0.2.9".parse().unwrap()),
+        ];
+        let mut peer_info_map = std::collections::HashMap::new();
+        peer_info_map.insert(
+            50,
+            PeerInfo {
+                peer_id: 50,
+                conns: vec![PeerConnInfo {
+                    is_closed: false,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        peer_info_map.insert(
+            200,
+            PeerInfo {
+                peer_id: 200,
+                conns: vec![PeerConnInfo {
+                    is_closed: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        peer_info_map.insert(
+            300,
+            PeerInfo {
+                peer_id: 300,
+                conns: vec![PeerConnInfo {
+                    is_closed: false,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        // Active direct peer (300) beats active relayed peer (100) and dead direct peer (200).
+        assert_eq!(
+            select_exit_peer_id(&routes, &peer_info_map, 1, "192.0.2.8"),
+            Some(300)
+        );
+        // Without direct active peer 300, active relayed peer (100 via 50) beats dead direct peer (200).
+        assert_eq!(
+            select_exit_peer_id(&routes, &peer_info_map, 300, "192.0.2.8"),
+            Some(100)
+        );
+        // When neither candidate has open peer info, lowest hop cost wins.
+        assert_eq!(
+            select_exit_peer_id(&routes, &std::collections::HashMap::new(), 300, "192.0.2.8"),
+            Some(200)
+        );
+        assert_eq!(
+            select_exit_peer_id(&routes, &peer_info_map, 1, "192.0.2.99"),
+            None
+        );
     }
 }

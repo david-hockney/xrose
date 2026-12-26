@@ -367,6 +367,38 @@ impl MeshController {
         Ok(id)
     }
 
+    /// Persist exit-binding updates (`exit_node`, `outbound_port`, `outbound_secret`)
+    /// without requiring the profile to disconnect first. Callers reconnect an
+    /// active worker immediately afterwards.
+    pub(crate) fn save_exit_binding(&self, mut profile: MeshProfile) -> Result<()> {
+        profile.validate()?;
+        let mut profiles = self.profiles.write();
+        let index = profiles
+            .iter()
+            .position(|p| p.id == profile.id)
+            .ok_or_else(|| Error::config("组网配置不存在"))?;
+        let mut expected = profiles[index].clone();
+        expected.exit_node = profile.exit_node.clone();
+        expected.outbound_port = profile.outbound_port;
+        if profile.outbound_secret.0.is_empty() {
+            profile.outbound_secret = profiles[index].outbound_secret.clone();
+        }
+        expected.outbound_secret = profile.outbound_secret.clone();
+        if expected != profile {
+            return Err(Error::other("请先断开组网，再编辑连接配置"));
+        }
+        if profile.outbound_port != 0
+            && profiles
+                .iter()
+                .any(|p| p.id != profile.id && p.outbound_port == profile.outbound_port)
+        {
+            return Err(Error::config("该出口出站端口已被其他组网配置使用"));
+        }
+        self.store.save_mesh_profile(&profile)?;
+        profiles[index] = profile;
+        Ok(())
+    }
+
     /// Derive the WireGuard portal client configuration on demand without storing
     /// the generated private key inside snapshots or logs.
     pub fn vpn_portal_client_config(&self, id: &str) -> Result<String> {

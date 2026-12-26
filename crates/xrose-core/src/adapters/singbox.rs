@@ -689,6 +689,23 @@ impl CoreAdapter for SingBoxAdapter {
                 let process = super::mesh::transport_process_path(CoreKind::SingBox, process);
                 rules.push(json!({"inbound":["mesh-system-tun"],"process_path":[process],"action":"route","outbound":"direct"}));
             }
+        } else if ctx.mesh.active
+            && let Some(process) = ctx.mesh.transport_process.as_deref()
+        {
+            let tun_tags: Vec<&str> = compiled_inbounds
+                .iter()
+                .filter(|inbound| inbound.kind == "tun")
+                .map(|inbound| inbound.tag.as_str())
+                .collect();
+            if !tun_tags.is_empty() {
+                let process = super::mesh::transport_process_path(CoreKind::SingBox, process);
+                rules.push(json!({
+                    "inbound": tun_tags,
+                    "process_path": [process],
+                    "action": "route",
+                    "outbound": "direct"
+                }));
+            }
         }
         for inbound in listeners.iter().filter(|inbound| {
             !inbound.udp && matches!(inbound.kind, InboundKind::Socks | InboundKind::Mixed)
@@ -3555,6 +3572,7 @@ mod tests {
                 suffix: "example.ts.net".into(),
                 address: "127.0.0.153".into(),
             }],
+            ..Default::default()
         };
         let compiled = SingBoxAdapter.compile(&model, &settings, &ctx).unwrap();
         let tun = compiled.json["inbounds"]
@@ -4924,6 +4942,49 @@ mod tests {
             outbounds
                 .iter()
                 .all(|o| o["tag"] != bad_chain.outbound_tag())
+        );
+    }
+
+    #[test]
+    fn proxy_tun_bypasses_dedicated_mesh_helper_before_dns_hijack() {
+        use crate::adapters::XrayAdapter;
+        use crate::mesh::coexist::CoexistencePlan;
+        let (mut model, settings, mut ctx) = sample();
+        let tun = model
+            .inbounds
+            .iter_mut()
+            .find(|i| i.kind == InboundKind::Tun)
+            .unwrap();
+        tun.enabled = true;
+        let tun_tag = tun.tag.clone();
+        ctx.mesh = CoexistencePlan {
+            active: true,
+            transport_process: Some(r"\\?\C:\Xrose\helper\xrose-helper.exe".into()),
+            ..Default::default()
+        };
+
+        let sb = SingBoxAdapter.compile(&model, &settings, &ctx).unwrap();
+        let sb_rules = sb.json["route"]["rules"].as_array().unwrap();
+        assert_eq!(
+            sb_rules[0],
+            json!({
+                "inbound": [tun_tag],
+                "process_path": [r"C:\Xrose\helper\xrose-helper.exe"],
+                "action": "route",
+                "outbound": "direct"
+            })
+        );
+
+        let xr = XrayAdapter.compile(&model, &settings, &ctx).unwrap();
+        let xr_rules = xr.json["routing"]["rules"].as_array().unwrap();
+        assert_eq!(
+            xr_rules[1],
+            json!({
+                "type": "field",
+                "inboundTag": [tun_tag],
+                "process": ["C:/Xrose/helper/xrose-helper.exe"],
+                "outboundTag": "direct"
+            })
         );
     }
 }

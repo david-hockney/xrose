@@ -7444,7 +7444,7 @@ impl AppService {
         let states = &mesh.networks;
         self.reconcile_taildrop_tasks(states);
         let previous = self.inner.core.mesh_plan();
-        let plan = match crate::mesh::coexist::plan(states, &[]) {
+        let mut plan = match crate::mesh::coexist::plan(states, &[]) {
             Ok(plan) => plan,
             Err(error) => {
                 // A route conflict is never debounced. Keep the previously protected worker.
@@ -7462,6 +7462,9 @@ impl AppService {
                 return Err(error);
             }
         };
+        if plan.active {
+            plan.transport_process = self.mesh_transport_process();
+        }
         if automatic
             && self.is_running()
             && self.inner.mesh_reconnect.lock().coalesce(

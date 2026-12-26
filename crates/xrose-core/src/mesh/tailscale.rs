@@ -301,6 +301,7 @@ pub async fn check_configuration(paths: &crate::paths::AppPaths) -> Result<()> {
             suffix: "offline.ts.net".into(),
             address: "127.0.0.153".into(),
         }],
+        ..Default::default()
     };
     let compiled =
         crate::adapters::adapter_for(CoreKind::SingBox).compile(&model, &settings, &ctx)?;

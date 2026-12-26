@@ -113,7 +113,7 @@ impl AppService {
                 next.outbound_secret = MeshSecret(uuid::Uuid::new_v4().simple().to_string());
             }
             next.validate()?;
-            self.inner.mesh.save(next.clone())?;
+            self.inner.mesh.save_exit_binding(next.clone())?;
             crate::mesh::controller::upsert_outbound_without_groups(
                 model,
                 crate::mesh::controller::outbound_node(&next),
@@ -201,6 +201,22 @@ impl AppService {
                 }
                 Err(error) => {
                     let _ = mesh.disconnect(provider).await;
+                    let _ = mesh.save_exit_binding(prepared.old_profile.clone());
+                    {
+                        let mut model = service.inner.model.write();
+                        let gateway_id = format!("mesh-exit-{}", prepared.old_profile.id);
+                        if prepared.old_profile.outbound_port == 0 {
+                            model.remove_node(&gateway_id);
+                        } else {
+                            crate::mesh::controller::upsert_outbound_without_groups(
+                                &mut model,
+                                crate::mesh::controller::outbound_node(&prepared.old_profile),
+                            );
+                        }
+                    }
+                    let _ = service.persist_model_domains(&[ConfigSubdomain::Nodes]);
+                    service.bump_revisions(&[ConfigSubdomain::Nodes]);
+                    service.bump_mesh_revision();
                     let _ = mesh
                         .start_profile(prepared.old_profile.clone(), &network, None)
                         .await;
@@ -583,5 +599,67 @@ mod tests {
             .unwrap()
             .enabled;
         assert!(!r1_after, "conflicting mesh rule must remain disabled");
+    }
+
+    #[test]
+    fn mesh_route_provisions_exit_binding_while_profile_is_connected() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = AppService::with_paths(AppPaths::from_root(dir.path())).unwrap();
+        let profile = MeshProfile {
+            id: "33333333-3333-4333-8333-333333333333".into(),
+            name: "办公组网".into(),
+            provider: MeshProvider::EasyTier,
+            hostname: "home-win".into(),
+            network_name: "demo-office".into(),
+            network_secret: MeshSecret("demo-secret".into()),
+            peers: vec!["tcp://192.0.2.1:11010".into()],
+            ..Default::default()
+        };
+        let id = service.save_mesh_profile(profile.clone()).unwrap();
+        service.inner.mesh.set_trust_test_session(
+            crate::mesh::MeshRuntimeView {
+                profile_id: id.clone(),
+                provider: MeshProvider::EasyTier,
+                phase: MeshPhase::Connected,
+                interface: "xrose-mesh-et-test".into(),
+                addresses: vec!["192.0.2.4".into()],
+                peers: vec![crate::mesh::MeshPeer {
+                    id: "9001".into(),
+                    name: "office-exit".into(),
+                    addresses: vec!["192.0.2.8".into()],
+                    online: true,
+                    offers_exit: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            1,
+        );
+
+        let mut action = RouteAction::mesh_via(mesh_target(
+            &id,
+            "9001",
+            MeshProvider::EasyTier,
+            "office-exit",
+            "192.0.2.8",
+        ));
+        let mut model = service.model();
+        let prepared = service
+            .prepare_mesh_route_for_model(&mut model, None, &mut action)
+            .unwrap()
+            .expect("connected profile should provision exit binding");
+        assert_eq!(prepared.next_profile.exit_node, "192.0.2.8");
+        assert!(prepared.next_profile.outbound_port >= 1024);
+        assert_eq!(
+            service.inner.mesh.profile(&id).unwrap().exit_node,
+            "192.0.2.8"
+        );
+        assert!(model.node(&format!("mesh-exit-{id}")).is_some());
+
+        // Unrelated connection edits must still be blocked while connected.
+        let mut mutated = service.inner.mesh.profile(&id).unwrap();
+        mutated.network_name = "changed-while-connected".into();
+        let err = service.inner.mesh.save_exit_binding(mutated).unwrap_err();
+        assert!(err.to_string().contains("请先断开组网"));
     }
 }

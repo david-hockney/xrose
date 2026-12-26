@@ -328,6 +328,23 @@ impl CoreAdapter for XrayAdapter {
                 let process = super::mesh::transport_process_path(CoreKind::Xray, process);
                 rules.push(json!({"type":"field","inboundTag":["mesh-system-tun"],"process":[process],"outboundTag":"direct"}));
             }
+        } else if ctx.mesh.active
+            && let Some(process) = ctx.mesh.transport_process.as_deref()
+        {
+            let tun_tags: Vec<&str> = compiled_inbounds
+                .iter()
+                .filter(|inbound| inbound.kind == "tun")
+                .map(|inbound| inbound.tag.as_str())
+                .collect();
+            if !tun_tags.is_empty() {
+                let process = super::mesh::transport_process_path(CoreKind::Xray, process);
+                rules.push(json!({
+                    "type": "field",
+                    "inboundTag": tun_tags,
+                    "process": [process],
+                    "outboundTag": "direct"
+                }));
+            }
         }
         if model.dns.enabled {
             for (index, server) in model.dns.servers.iter().enumerate() {

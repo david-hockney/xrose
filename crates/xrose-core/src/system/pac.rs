@@ -240,6 +240,7 @@ mod tests {
                 cidr: "fd7a:115c:a1e0::/48".into(),
                 interface: "mesh-test".into(),
             }],
+            ..Default::default()
         };
         server.update_mesh(&plan);
         let first = server.content.read().clone();

@@ -34,6 +34,7 @@ pub(super) struct ReconnectState {
 // take effect immediately, even if another worker is also being restarted.
 fn covers(old: &CoexistencePlan, next: &CoexistencePlan) -> bool {
     (!next.active || old.active)
+        && (next.transport_process.is_none() || old.transport_process == next.transport_process)
         && next.routes.iter().all(|r| old.routes.contains(r))
         && next.dns.iter().all(|d| old.dns.contains(d))
 }
@@ -402,6 +403,16 @@ impl AppService {
         Ok(())
     }
 
+    pub(super) fn mesh_transport_process(&self) -> Option<String> {
+        let helper = self
+            .inner
+            .mesh
+            .helper_executable()
+            .or_else(|| self.helper_status().executable);
+        let current = std::env::current_exe().ok();
+        crate::mesh::coexist::dedicated_transport_process(helper.as_deref(), current.as_deref())
+    }
+
     pub(super) async fn connect_mesh_worker(&self, profile: MeshProfile) -> Result<()> {
         self.start_mesh_worker(profile, false).await
     }
@@ -421,6 +432,7 @@ impl AppService {
         let profile_id = profile.id.clone();
         let mut preflight = self.inner.core.mesh_plan();
         preflight.active = true;
+        preflight.transport_process = self.mesh_transport_process();
         if let Err(error) = self.apply_mesh_plan(preflight).await {
             self.stop_exit_gateway(&profile_id).await;
             return Err(error);

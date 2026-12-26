@@ -11,7 +11,10 @@ use smoltcp::wire::IpProtocol;
 use std::{
     collections::HashSet,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -99,6 +102,7 @@ struct StackHandle {
 struct DualStack {
     v4: Option<StackHandle>,
     v6: Option<StackHandle>,
+    exit_peer: Option<tokio::sync::watch::Receiver<Option<u32>>>,
 }
 
 struct PacketSink {
@@ -272,6 +276,7 @@ pub struct Gateway {
     address_v4: Option<Ipv4Addr>,
     address_v6: Option<Ipv6Addr>,
     exit_peer: tokio::sync::watch::Sender<Option<u32>>,
+    latency_first: Arc<AtomicBool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -282,6 +287,7 @@ fn spawn_stack(
     route: GatewayRoute,
     peer: Arc<PeerManagerCore>,
     selected: tokio::sync::watch::Receiver<Option<u32>>,
+    latency_first: Arc<AtomicBool>,
 ) -> Result<(
     StackHandle,
     mpsc::Sender<std::io::Result<Vec<u8>>>,
@@ -336,11 +342,15 @@ fn spawn_stack(
             let Some(id) = *selected.borrow() else {
                 continue;
             };
+            if id == 0 {
+                continue;
+            }
             let mut packet = ZCPacket::new_with_payload(&data);
             packet.fill_peer_manager_hdr(peer.my_peer_id(), id, PacketType::Data as u8);
             packet
                 .mut_peer_manager_header()
                 .unwrap()
+                .set_latency_first(latency_first.load(Ordering::Relaxed))
                 .set_exit_node(true);
             let _ = peer.send_msg_for_proxy(packet, id).await;
         }
@@ -361,13 +371,18 @@ impl Gateway {
             return Err(Error::config("EasyTier 虚拟地址未就绪"));
         }
         let (exit_peer, selected) = tokio::sync::watch::channel(None);
+        let latency_first = Arc::new(AtomicBool::new(false));
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
             .await
             .map_err(|_| Error::other("无法监听本地组网网关，请检查端口占用"))?;
         let listen = listener.local_addr()?;
 
         let mut tasks = Vec::new();
-        let mut stacks = DualStack::default();
+        let mut stacks = DualStack {
+            v4: None,
+            v6: None,
+            exit_peer: matches!(route, GatewayRoute::SelectedExit).then(|| selected.clone()),
+        };
         let mut sender_v4 = None;
         let mut ports_v4 = Ports::default();
         if let Some(v4) = address_v4 {
@@ -378,6 +393,7 @@ impl Gateway {
                 route,
                 peer.clone(),
                 selected.clone(),
+                latency_first.clone(),
             )?;
             ports_v4 = handle.ports.clone();
             stacks.v4 = Some(handle);
@@ -395,6 +411,7 @@ impl Gateway {
                 route,
                 peer.clone(),
                 selected.clone(),
+                latency_first.clone(),
             )?;
             ports_v6 = handle.ports.clone();
             stacks.v6 = Some(handle);
@@ -432,11 +449,16 @@ impl Gateway {
             address_v4: address_v4.map(|n| n.addr()),
             address_v6: address_v6.map(|n| n.addr()),
             exit_peer,
+            latency_first,
             tasks,
         })
     }
     pub fn set_exit_peer(&self, peer: Option<u32>) {
         self.exit_peer.send_replace(peer);
+    }
+
+    pub fn set_latency_first(&self, enabled: bool) {
+        self.latency_first.store(enabled, Ordering::Relaxed);
     }
 
     pub fn check_addresses(
@@ -606,6 +628,18 @@ async fn serve(mut socket: TcpStream, stacks: DualStack, password: &str) -> std:
     })
     .await
     .map_err(|_| invalid())??;
+    if command == 1 || command == 3 {
+        // Fail fast instead of silently dropping SYNs until the 15s connect
+        // timeout when the selected EasyTier exit peer is not currently routed.
+        if stacks
+            .exit_peer
+            .as_ref()
+            .is_some_and(|rx| rx.borrow().is_none())
+        {
+            socket.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+            return Err(invalid());
+        }
+    }
     if command == 1 {
         let stack = match target {
             SocketAddr::V4(_) => stacks.v4.as_ref().ok_or_else(invalid)?,
@@ -1114,6 +1148,7 @@ mod tests {
                     ports: Ports::default(),
                     domain: socket2::Domain::IPV6,
                 }),
+                exit_peer: None,
             };
 
             let mut listener = remote
@@ -1226,6 +1261,7 @@ mod tests {
                             domain: socket2::Domain::IPV4,
                         }),
                         v6: None,
+                        exit_peer: None,
                     };
                     clients.spawn(serve(socket, stacks, "test"));
                 }
@@ -1365,5 +1401,46 @@ mod tests {
 
         sent.insert("198.51.100.1:443".parse().unwrap());
         assert_eq!(udp_relay_idle(&sent), UDP_IDLE);
+    }
+
+    #[tokio::test]
+    async fn selected_exit_fails_fast_when_no_exit_peer_is_resolved() {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (local, _remote) = virtual_pair();
+            let (_tx, rx) = tokio::sync::watch::channel(None);
+            let stacks = DualStack {
+                v4: Some(StackHandle {
+                    net: local,
+                    ports: Ports::default(),
+                    domain: socket2::Domain::IPV4,
+                }),
+                v6: None,
+                exit_peer: Some(rx),
+            };
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                serve(socket, stacks, "test").await
+            });
+            let mut client = TcpStream::connect(address).await.unwrap();
+            client.write_all(&[5, 1, 2]).await.unwrap();
+            let mut reply = [0; 2];
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, [5, 2]);
+            client.write_all(b"\x01\x05xrose\x04test").await.unwrap();
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, [1, 0]);
+            client
+                .write_all(&[5, 1, 0, 1, 203, 0, 113, 5, 1, 187])
+                .await
+                .unwrap();
+            let mut socks_reply = [0; 10];
+            client.read_exact(&mut socks_reply).await.unwrap();
+            assert_eq!(socks_reply[..2], [5, 4]);
+            assert!(server.await.unwrap().is_err());
+        })
+        .await
+        .expect("gateway must reject immediately instead of hanging 15s when exit_peer is None");
     }
 }
