@@ -37,36 +37,77 @@ const KINDS: [Kind; 4] = [
     },
 ];
 
-fn networksetup(args: &[&str]) -> Result<String> {
+enum NetworksetupError {
+    MissingService,
+    Command(Error),
+}
+
+impl NetworksetupError {
+    fn into_error(self, op: &str) -> Error {
+        match self {
+            Self::MissingService => Error::other(format!(
+                "macOS 系统代理操作 {op} 失败，请检查网络服务与权限后重试"
+            )),
+            Self::Command(err) => err,
+        }
+    }
+}
+
+fn is_missing_service_output(stdout: &str, stderr: &str) -> bool {
+    [stdout, stderr].into_iter().any(|text| {
+        text.contains("Unable to find item in network database")
+            || text.contains("is not a recognized network service")
+    })
+}
+
+fn networksetup_checked(args: &[&str]) -> std::result::Result<String, NetworksetupError> {
     let output = Command::new("/usr/sbin/networksetup")
         .env("LC_ALL", "C")
         .args(args)
-        .output()?;
+        .output()
+        .map_err(|e| NetworksetupError::Command(e.into()))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() || stdout.lines().any(|line| line.starts_with("** Error:")) {
+        if is_missing_service_output(&stdout, &stderr) {
+            return Err(NetworksetupError::MissingService);
+        }
         // Arguments and output can contain the original PAC URL.
-        return Err(Error::other(format!(
+        return Err(NetworksetupError::Command(Error::other(format!(
             "macOS 系统代理操作 {} 失败，请检查网络服务与权限后重试",
             args[0]
-        )));
+        ))));
     }
     Ok(stdout.trim().to_owned())
 }
 
 pub(super) fn capture() -> Result<BTreeMap<String, String>> {
-    let services = networksetup(&["-listallnetworkservices"])?;
+    capture_with(networksetup_checked)
+}
+
+fn capture_with(
+    mut run: impl FnMut(&[&str]) -> std::result::Result<String, NetworksetupError>,
+) -> Result<BTreeMap<String, String>> {
+    let services = run(&["-listallnetworkservices"])
+        .map_err(|err| err.into_error("-listallnetworkservices"))?;
     let mut entries = BTreeMap::new();
-    for service in services
+    'services: for service in services
         .lines()
         .skip(1)
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.starts_with('*'))
     {
+        let mut service_entries = Vec::with_capacity(KINDS.len());
         for k in KINDS {
-            let raw = networksetup(&[k.get, service])?;
+            let raw = match run(&[k.get, service]) {
+                Ok(raw) => raw,
+                Err(NetworksetupError::MissingService) => continue 'services,
+                Err(NetworksetupError::Command(err)) => return Err(err),
+            };
             k.parse(&raw)?;
-            entries.insert(format!("{service}/{}", k.key), raw);
+            service_entries.push((format!("{service}/{}", k.key), raw));
         }
+        entries.extend(service_entries);
     }
     if entries.is_empty() {
         return Err(Error::other("未找到已启用的网络服务"));
@@ -122,23 +163,49 @@ impl Kind {
             && (target.address.is_empty() || target.address == current.address)
     }
 
-    fn apply_value(self, service: &str, current: &Value, target: &Value) -> Result<()> {
+    /// Applies `target` to `service`. Returns `Ok(false)` when the service has
+    /// been removed from the macOS network database since it was snapshotted.
+    fn apply_value_with(
+        self,
+        service: &str,
+        current: &Value,
+        target: &Value,
+        run: &mut impl FnMut(&[&str]) -> std::result::Result<String, NetworksetupError>,
+    ) -> Result<bool> {
         if self.matches(current, target) {
-            return Ok(());
+            return Ok(true);
         }
         // A user may edit the service while other services are being processed.
-        let latest = self.parse(&networksetup(&[self.get, service])?)?;
+        let latest_raw = match run(&[self.get, service]) {
+            Ok(raw) => raw,
+            Err(NetworksetupError::MissingService) => return Ok(false),
+            Err(NetworksetupError::Command(err)) => return Err(err),
+        };
+        let latest = self.parse(&latest_raw)?;
         if &latest != current {
-            return Ok(());
+            return Ok(true);
         }
-        self.write(service, current, target, |args| {
-            networksetup(args).map(drop)
+        let mut vanished = false;
+        self.write(service, current, target, |args| match run(args) {
+            Ok(_) => Ok(()),
+            Err(NetworksetupError::MissingService) => {
+                vanished = true;
+                Ok(())
+            }
+            Err(NetworksetupError::Command(err)) => Err(err),
         })?;
-        let raw = networksetup(&[self.get, service])?;
+        if vanished {
+            return Ok(false);
+        }
+        let raw = match run(&[self.get, service]) {
+            Ok(raw) => raw,
+            Err(NetworksetupError::MissingService) => return Ok(false),
+            Err(NetworksetupError::Command(err)) => return Err(err),
+        };
         if !self.matches(&self.parse(&raw)?, target) {
             return Err(Error::other("macOS 未应用代理设置，请检查网络服务后重试"));
         }
-        Ok(())
+        Ok(true)
     }
 
     fn write(
@@ -283,6 +350,24 @@ pub(super) fn apply(
     refresh: bool,
     path: &Path,
 ) -> Result<()> {
+    apply_with(
+        entries,
+        snapshot,
+        targets,
+        refresh,
+        path,
+        networksetup_checked,
+    )
+}
+
+fn apply_with(
+    entries: &BTreeMap<String, String>,
+    snapshot: &mut ProxySnapshot,
+    targets: &BTreeMap<String, Value>,
+    refresh: bool,
+    path: &Path,
+    mut run: impl FnMut(&[&str]) -> std::result::Result<String, NetworksetupError>,
+) -> Result<()> {
     let mut plan = Vec::new();
     for (key, raw) in entries {
         let (service, kind) = entry(key)?;
@@ -295,25 +380,49 @@ pub(super) fn apply(
     // Journal all possible intermediate values before changing the first service.
     save(snapshot, path)?;
     for (key, service, kind, current, target) in plan {
-        kind.apply_value(service, &current, &target)?;
-        snapshot.macos_writes.insert(key.clone(), vec![target]);
+        if kind.apply_value_with(service, &current, &target, &mut run)? {
+            snapshot.macos_writes.insert(key.clone(), vec![target]);
+        } else {
+            snapshot.entries.remove(key);
+            snapshot.macos_writes.remove(key);
+        }
     }
     save(snapshot, path)
 }
 
-pub(super) fn restore(mut snapshot: ProxySnapshot, path: &Path) -> Result<()> {
+pub(super) fn restore(snapshot: ProxySnapshot, path: &Path) -> Result<()> {
+    restore_with(snapshot, path, networksetup_checked)
+}
+
+fn restore_with(
+    mut snapshot: ProxySnapshot,
+    path: &Path,
+    mut run: impl FnMut(&[&str]) -> std::result::Result<String, NetworksetupError>,
+) -> Result<()> {
     let mut error = None;
     let mut plan = Vec::new();
+    let mut removable = Vec::new();
     for (key, raw) in &snapshot.entries {
         let change = (|| -> Result<_> {
             let (service, kind) = entry(key)?;
-            let current = kind.parse(&networksetup(&[kind.get, service])?)?;
+            let current_raw = match run(&[kind.get, service]) {
+                Ok(raw) => raw,
+                Err(NetworksetupError::MissingService) => {
+                    // The network service was removed or renamed after capture; nothing left to restore.
+                    removable.push(key.clone());
+                    return Ok(None);
+                }
+                Err(NetworksetupError::Command(err)) => return Err(err),
+            };
+            let current = kind.parse(&current_raw)?;
             let original = kind.parse(raw)?;
             if !can_restore(&snapshot, key, kind, &current, &original) {
+                removable.push(key.clone());
                 return Ok(None);
             }
             let target = original.retaining_address(&current);
             if current == target {
+                removable.push(key.clone());
                 return Ok(None);
             }
             Ok(Some((
@@ -337,13 +446,24 @@ pub(super) fn restore(mut snapshot: ProxySnapshot, path: &Path) -> Result<()> {
                 .insert(key.clone(), current.transition_to(target));
         }
         save(&snapshot, path)?;
-        for (_, service, kind, current, target) in plan {
-            if let Err(err) = kind.apply_value(&service, &current, &target) {
-                error = Some(err);
+        for (key, service, kind, current, target) in plan {
+            match kind.apply_value_with(&service, &current, &target, &mut run) {
+                Ok(_) => removable.push(key),
+                Err(err) => error = Some(err),
             }
         }
     }
-    error.map_or(Ok(()), Err)
+    if let Some(err) = error {
+        if !removable.is_empty() {
+            for key in removable {
+                snapshot.entries.remove(&key);
+                snapshot.macos_writes.remove(&key);
+            }
+            let _ = save(&snapshot, path);
+        }
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -438,5 +558,117 @@ mod tests {
                     .is_ok()
             );
         }
+    }
+
+    #[test]
+    fn missing_service_error_detection_matches_networksetup_messages() {
+        assert!(is_missing_service_output(
+            "** Error: Unable to find item in network database.",
+            ""
+        ));
+        assert!(is_missing_service_output(
+            "",
+            "Fixture is not a recognized network service."
+        ));
+        assert!(!is_missing_service_output(
+            "** Error: The parameters were not valid.",
+            ""
+        ));
+    }
+
+    #[test]
+    fn capture_skips_transient_missing_services_and_keeps_active_ones() {
+        let entries = capture_with(|args| match args {
+            ["-listallnetworkservices"] => Ok(
+                "An asterisk (*) denotes that a network service is disabled.\nPPPoE\n*iPhone USB\nTransient\nUSB 10/100/1000 LAN\n"
+                    .into(),
+            ),
+            [_, "Transient"] => Err(NetworksetupError::MissingService),
+            ["-getautoproxyurl", _] => Ok("URL: (null)\nEnabled: No".into()),
+            [_, _] => Ok("Enabled: No\nServer: \nPort: 0".into()),
+            other => panic!("unexpected networksetup args: {other:?}"),
+        })
+        .unwrap();
+        assert!(entries.contains_key("PPPoE/webproxy"));
+        assert!(entries.contains_key("USB 10/100/1000 LAN/webproxy"));
+        assert!(!entries.keys().any(|k| k.starts_with("Transient/")));
+        assert!(!entries.keys().any(|k| k.contains("iPhone")));
+    }
+
+    #[test]
+    fn restore_skips_vanished_services_and_restores_remaining_services() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("proxy-snapshot.json");
+        let off = "Enabled: No\nServer: \nPort: 0";
+        let on_local = "Enabled: Yes\nServer: 127.0.0.1\nPort: 7890";
+        let local_val = KINDS[0].parse(on_local).unwrap();
+        let snapshot = ProxySnapshot {
+            backend: ProxyBackend::MacOs.label().into(),
+            entries: BTreeMap::from([
+                ("Vanished/webproxy".into(), off.into()),
+                ("PPPoE/webproxy".into(), off.into()),
+            ]),
+            macos_writes: BTreeMap::from([
+                ("Vanished/webproxy".into(), vec![local_val.clone()]),
+                ("PPPoE/webproxy".into(), vec![local_val]),
+            ]),
+            applied_at: 0,
+            http_host: "127.0.0.1".into(),
+            http_port: 7890,
+            pac_url: None,
+        };
+        let off_retaining = "Enabled: No\nServer: 127.0.0.1\nPort: 7890";
+        let mut pppoe_enabled = true;
+        restore_with(snapshot, &path, |args| match args {
+            ["-getwebproxy", "Vanished"] => Err(NetworksetupError::MissingService),
+            ["-getwebproxy", "PPPoE"] => Ok(if pppoe_enabled {
+                on_local
+            } else {
+                off_retaining
+            }
+            .into()),
+            ["-setwebproxystate", "PPPoE", "off"] => {
+                pppoe_enabled = false;
+                Ok(String::new())
+            }
+            other => panic!("unexpected networksetup args: {other:?}"),
+        })
+        .unwrap();
+        assert!(!pppoe_enabled);
+    }
+
+    #[test]
+    fn restore_prunes_vanished_entries_when_another_service_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("proxy-snapshot.json");
+        let off = "Enabled: No\nServer: \nPort: 0";
+        let on_local = "Enabled: Yes\nServer: 127.0.0.1\nPort: 7890";
+        let local_val = KINDS[0].parse(on_local).unwrap();
+        let snapshot = ProxySnapshot {
+            backend: ProxyBackend::MacOs.label().into(),
+            entries: BTreeMap::from([
+                ("Vanished/webproxy".into(), off.into()),
+                ("PPPoE/webproxy".into(), off.into()),
+            ]),
+            macos_writes: BTreeMap::from([
+                ("Vanished/webproxy".into(), vec![local_val.clone()]),
+                ("PPPoE/webproxy".into(), vec![local_val]),
+            ]),
+            applied_at: 0,
+            http_host: "127.0.0.1".into(),
+            http_port: 7890,
+            pac_url: None,
+        };
+        let err = restore_with(snapshot, &path, |args| match args {
+            ["-getwebproxy", "Vanished"] => Err(NetworksetupError::MissingService),
+            ["-getwebproxy", "PPPoE"] => Err(NetworksetupError::Command(Error::other(
+                "permission denied",
+            ))),
+            other => panic!("unexpected networksetup args: {other:?}"),
+        });
+        assert!(err.is_err());
+        let saved: ProxySnapshot = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(!saved.entries.contains_key("Vanished/webproxy"));
+        assert!(saved.entries.contains_key("PPPoE/webproxy"));
     }
 }
