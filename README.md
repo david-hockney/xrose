@@ -211,4 +211,3 @@ xrose-cli doctor                     # 网络环境诊断
 
 - Xrose 采用 **GPL-3.0-or-later** 许可协议，详见 [LICENSE](LICENSE)。
 - 界面框架基于 GPUI / GPUI Kit（Apache-2.0）；`sing-box`、`Xray-core`、`EasyTier`、`Tailscale` 及预置规则集适用各自的开源许可证。
-- 社区友链：[LINUX DO](https://linux.do/)
