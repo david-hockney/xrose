@@ -17,6 +17,7 @@ fn verified(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(windows)]
 pub(crate) fn is_installed(paths: &crate::paths::AppPaths) -> bool {
     verified(&archive_path(paths)).is_ok()
 }

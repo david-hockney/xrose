@@ -358,7 +358,8 @@ mod tests {
     #[test]
     fn staging_waits_for_concurrent_lock_and_keeps_pending_count_stable() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path(), 100).unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let store = Store::open(&root, 100).unwrap();
         std::fs::write(store.incoming().join("sample.txt"), b"hello").unwrap();
         let staging = Arc::new(Staging::new(store));
         assert_eq!(staging.pending(), 0);
