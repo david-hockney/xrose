@@ -1208,6 +1208,12 @@ impl Backend {
             &secret,
             (bridge.port(), &password.0),
         )?;
+        if let Some(iface) = crate::system::network::auto_fallback_default_interface() {
+            crate::adapters::singbox::apply_mesh_outbound_interface(
+                &mut config,
+                &crate::adapters::ResolvedOutboundInterface::Explicit(iface),
+            );
+        }
         let services = super::service_gateway::Gateway::start(
             &p.service_forwards,
             (with_interface && p.tailscale.allow_inbound)

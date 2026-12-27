@@ -164,6 +164,21 @@ impl HttpLatencyMode {
     }
 }
 
+/// How the core binds outbound sockets to a host network interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboundInterfaceMode {
+    /// Let the core auto-detect the default uplink (and on macOS automatically
+    /// bind a point-to-point primary interface such as PPPoE `ppp0`).
+    #[default]
+    Auto,
+    /// Disable `auto_detect_interface` and follow the OS routing table without
+    /// binding sockets to a specific interface.
+    SystemRouting,
+    /// Disable `auto_detect_interface` and bind outbounds to `outbound_interface`.
+    Manual,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Settings {
@@ -195,6 +210,8 @@ pub struct Settings {
     pub pac_port: u16,
     pub tun_enabled: bool,
     pub tun_strict_route: bool,
+    pub outbound_interface_mode: OutboundInterfaceMode,
+    pub outbound_interface: String,
     pub autostart: bool,
     /// Start the core with the saved proxy mode whenever the GUI launches.
     #[serde(alias = "autostart_proxy")]
@@ -287,6 +304,8 @@ impl Default for Settings {
             pac_port: 7891,
             tun_enabled: false,
             tun_strict_route: true,
+            outbound_interface_mode: OutboundInterfaceMode::default(),
+            outbound_interface: String::new(),
             autostart: false,
             startup_proxy: false,
             startup_tailscale: None,
@@ -400,6 +419,7 @@ impl Settings {
         } else {
             settings.domestic_urltest_url = DEFAULT_DOMESTIC_URLTEST_URL.into();
         }
+        settings.outbound_interface = settings.outbound_interface.trim().to_string();
         Ok(settings)
     }
 
@@ -479,6 +499,12 @@ impl Settings {
             return true;
         }
         if self.effective_tun() && self.tun_strict_route != old.tun_strict_route {
+            return true;
+        }
+        if self.outbound_interface_mode != old.outbound_interface_mode
+            || (self.outbound_interface_mode == OutboundInterfaceMode::Manual
+                && self.outbound_interface.trim() != old.outbound_interface.trim())
+        {
             return true;
         }
         let log_changed = match core {
@@ -899,5 +925,41 @@ mod tests {
             Settings::load(&path).unwrap().http_latency_mode,
             HttpLatencyMode::FullHandshake
         );
+    }
+
+    #[test]
+    fn outbound_interface_settings_persist_trim_and_trigger_core_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let model = crate::model::AppModel::default();
+        let base = Settings::default();
+        assert_eq!(base.outbound_interface_mode, OutboundInterfaceMode::Auto);
+        assert!(base.outbound_interface.is_empty());
+
+        let mut system_routing = base.clone();
+        system_routing.outbound_interface_mode = OutboundInterfaceMode::SystemRouting;
+        assert!(system_routing.requires_core_restart(&base, &model));
+
+        // Changing the manual text field while mode is Auto does not force a restart.
+        let mut auto_with_text = base.clone();
+        auto_with_text.outbound_interface = "ppp0".into();
+        assert!(!auto_with_text.requires_core_restart(&base, &model));
+
+        let mut manual = base.clone();
+        manual.outbound_interface_mode = OutboundInterfaceMode::Manual;
+        manual.outbound_interface = "  ppp0  ".into();
+        assert!(manual.requires_core_restart(&base, &model));
+        manual.save(&path).unwrap();
+
+        let loaded = Settings::load(&path).unwrap();
+        assert_eq!(
+            loaded.outbound_interface_mode,
+            OutboundInterfaceMode::Manual
+        );
+        assert_eq!(loaded.outbound_interface, "ppp0");
+
+        let mut manual_other = loaded.clone();
+        manual_other.outbound_interface = "en0".into();
+        assert!(manual_other.requires_core_restart(&loaded, &model));
     }
 }

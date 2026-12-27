@@ -69,6 +69,7 @@ impl CoreAdapter for XrayAdapter {
             return super::mesh::compile_client(CoreKind::Xray, model, settings, ctx);
         }
         let mut warnings = Vec::new();
+        let outbound_interface = super::resolve_outbound_interface(settings, ctx, &mut warnings);
         let mut effective = super::compilation_model(model, &mut warnings);
         let model = &effective;
         let direct = model.work_mode == crate::model::WorkMode::Direct;
@@ -152,7 +153,13 @@ impl CoreAdapter for XrayAdapter {
                         tun.tun.dns_hijack = false;
                         warnings.push("直连模式使用系统 DNS；Xray TUN 保留系统 DNS 设置以避免解析回环，代理入站仍使用配置的 DNS".into());
                     }
-                    inbounds.push(tun_inbound(&tun, ctx, model.dns.enabled, &mut warnings)?);
+                    inbounds.push(tun_inbound(
+                        &tun,
+                        ctx,
+                        model.dns.enabled,
+                        &outbound_interface,
+                        &mut warnings,
+                    )?);
                     compiled_inbounds.push(CompiledInbound {
                         listen: inbound.listen_address().into(),
                         tag: inbound.tag.clone(),
@@ -257,6 +264,12 @@ impl CoreAdapter for XrayAdapter {
         if model.dns.enabled {
             outbounds.push(json!({"tag": "dns-out", "protocol": "dns", "settings": {}}));
         }
+        let has_tun = compiled_inbounds.iter().any(|i| i.kind == "tun");
+        if let super::ResolvedOutboundInterface::Explicit(iface) = &outbound_interface {
+            for outbound in &mut outbounds {
+                set_xray_outbound_interface(outbound, iface);
+            }
+        }
 
         // Resolve group selections against successfully compiled nodes and chains only.
         let nodes = &effective.nodes;
@@ -278,6 +291,7 @@ impl CoreAdapter for XrayAdapter {
             effective.default_group = effective.groups.first().map(|g| g.id.clone());
         }
         let model = &effective;
+        super::active_proxy_tun_udp_warning(model, has_tun, &mut warnings);
 
         // --- Groups / balancers -----------------------------------------
         let mut balancers = Vec::new();
@@ -825,6 +839,7 @@ fn tun_inbound(
     inbound: &Inbound,
     ctx: &CompileContext,
     dns_enabled: bool,
+    outbound_interface: &super::ResolvedOutboundInterface,
     warnings: &mut Vec<String>,
 ) -> Result<Value> {
     let tun = &inbound.tun;
@@ -882,7 +897,23 @@ fn tun_inbound(
     if gateways.is_empty() {
         return Err(Error::config("TUN 至少需要一个 IPv4 或 IPv6 地址段"));
     }
-    let mut settings = json!({"mtu":tun.mtu, "gateway":gateways, "autoOutboundsInterface":"auto"});
+    let mut settings = json!({"mtu":tun.mtu, "gateway":gateways});
+    match outbound_interface {
+        super::ResolvedOutboundInterface::AutoDetect => {
+            settings["autoOutboundsInterface"] = json!("auto");
+        }
+        super::ResolvedOutboundInterface::Explicit(iface) => {
+            settings["autoOutboundsInterface"] = json!(iface);
+        }
+        super::ResolvedOutboundInterface::SystemRouting => {
+            if tun.auto_route {
+                warnings.push(
+                    "已设为跟随系统路由且未指定出站网卡；开启 Xray TUN 自动路由时可能导致流量回环，建议改用「自动」或手动指定出站网卡"
+                        .into(),
+                );
+            }
+        }
+    }
     // Let Xray choose an available utun name on macOS; other platforms use a stable name.
     if let Some(name) = tun.interface_name.as_deref().filter(|s| !s.is_empty()) {
         settings["name"] = json!(name);
@@ -1026,7 +1057,44 @@ pub(crate) fn bind_probe_interface(config: &mut Value, interface: &str) {
         .unwrap()
         .last_mut()
         .unwrap();
-    first_hop["streamSettings"]["sockopt"]["interface"] = json!(interface);
+    set_xray_outbound_interface(first_hop, interface);
+}
+
+fn set_xray_outbound_interface(outbound: &mut Value, interface: &str) {
+    if matches!(
+        outbound.get("protocol").and_then(Value::as_str),
+        Some("blackhole" | "dns" | "wireguard")
+    ) {
+        return;
+    }
+    if outbound
+        .pointer("/streamSettings/sockopt/dialerProxy")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return;
+    }
+    if outbound
+        .pointer("/streamSettings/sockopt/interface")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return;
+    }
+    let Some(obj) = outbound.as_object_mut() else {
+        return;
+    };
+    let stream = obj
+        .entry("streamSettings")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .expect("streamSettings object");
+    let sockopt = stream
+        .entry("sockopt")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .expect("sockopt object");
+    sockopt.insert("interface".into(), json!(interface));
 }
 
 fn set_xray_dialer_proxy(outbound: &mut Value, proxy_tag: &str) {
@@ -3055,5 +3123,60 @@ mod tests {
         assert_eq!(frag_out["protocol"], "freedom");
         assert_eq!(frag_out["settings"]["fragment"]["packets"], "1-3");
         assert_eq!(frag_out["settings"]["fragment"]["interval"], "5-15");
+    }
+
+    #[test]
+    fn outbound_interface_modes_bind_xray_tun_and_non_detoured_outbounds() {
+        use crate::settings::OutboundInterfaceMode;
+        let (mut model, mut settings, mut ctx) = sample();
+        ctx.mesh.routes.push(crate::mesh::coexist::MeshRoute {
+            cidr: "100.64.0.0/10".into(),
+            interface: "mesh-if".into(),
+        });
+        let tun = model
+            .inbounds
+            .iter_mut()
+            .find(|i| i.kind == InboundKind::Tun)
+            .unwrap();
+        tun.enabled = true;
+
+        // Manual binding sets autoOutboundsInterface and sockopt.interface without touching block/dns/mesh.
+        settings.outbound_interface_mode = OutboundInterfaceMode::Manual;
+        settings.outbound_interface = "ppp0".into();
+        let manual = XrayAdapter.compile(&model, &settings, &ctx).unwrap();
+        let tun_in = manual.json["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["protocol"] == "tun")
+            .unwrap();
+        assert_eq!(tun_in["settings"]["autoOutboundsInterface"], "ppp0");
+        let outbounds = manual.json["outbounds"].as_array().unwrap();
+        let direct = outbounds.iter().find(|o| o["tag"] == "direct").unwrap();
+        assert_eq!(direct["streamSettings"]["sockopt"]["interface"], "ppp0");
+        let proxy = outbounds
+            .iter()
+            .find(|o| o["tag"] == model.nodes[0].outbound_tag())
+            .unwrap();
+        assert_eq!(proxy["streamSettings"]["sockopt"]["interface"], "ppp0");
+        let block = outbounds.iter().find(|o| o["tag"] == "block").unwrap();
+        assert!(block.get("streamSettings").is_none());
+        let mesh = outbounds
+            .iter()
+            .find(|o| o["tag"] == "xrose-mesh-0")
+            .unwrap();
+        assert_eq!(mesh["streamSettings"]["sockopt"]["interface"], "mesh-if");
+
+        // SystemRouting omits autoOutboundsInterface and warns when TUN auto_route is enabled.
+        settings.outbound_interface_mode = OutboundInterfaceMode::SystemRouting;
+        let sys = XrayAdapter.compile(&model, &settings, &ctx).unwrap();
+        let tun_in = sys.json["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["protocol"] == "tun")
+            .unwrap();
+        assert!(tun_in["settings"].get("autoOutboundsInterface").is_none());
+        assert!(sys.warnings.iter().any(|w| w.contains("流量回环")));
     }
 }

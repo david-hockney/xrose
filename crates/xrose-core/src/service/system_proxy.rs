@@ -393,6 +393,22 @@ impl AppService {
         system::proxy::observer::subscribe(observation)
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn observe_uplink_interface(&self) -> Option<impl Drop> {
+        let weak = Arc::downgrade(&self.inner);
+        system::network::subscribe_auto_fallback_changes(move |_next| {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            let service = AppService { inner };
+            if service.settings().outbound_interface_mode
+                == crate::settings::OutboundInterfaceMode::Auto
+            {
+                service.mark_dirty();
+            }
+        })
+    }
+
     pub(super) fn close_system_proxy(&self) {
         let managed = {
             let mut requests = self.inner.proxy_requests.lock();

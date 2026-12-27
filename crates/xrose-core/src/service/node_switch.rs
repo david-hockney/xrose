@@ -579,7 +579,9 @@ impl AppService {
         let url = group.url.as_deref().unwrap_or(&settings.urltest_url);
         let bypass_tun = self.inner.core.native_tun_active();
         let mode = group.switch_mode();
-        let latency_mode = self.settings().http_latency_mode;
+        let current_settings = self.settings();
+        let latency_mode = current_settings.http_latency_mode;
+        let interface_policy = probe::ProbeInterfacePolicy::from_settings(&current_settings);
         let probe = GroupProbe {
             service: self,
             model: &model,
@@ -589,6 +591,7 @@ impl AppService {
             bypass_tun,
             mode,
             latency_mode,
+            interface_policy,
         };
         let target = report_main.then(|| self.tray_probe_target()).flatten();
         let current = probe.measure(active).await;
@@ -735,6 +738,7 @@ struct GroupProbe<'a> {
     bypass_tun: bool,
     mode: SwitchMode,
     latency_mode: crate::settings::HttpLatencyMode,
+    interface_policy: probe::ProbeInterfacePolicy,
 }
 
 impl GroupProbe<'_> {
@@ -752,6 +756,7 @@ impl GroupProbe<'_> {
                         &route,
                         self.bypass_tun,
                         true,
+                        &self.interface_policy,
                     )
                     .await
                 }
@@ -801,6 +806,7 @@ impl GroupProbe<'_> {
                         self.url,
                         self.bypass_tun,
                         self.latency_mode,
+                        &self.interface_policy,
                     )
                     .await
                 }

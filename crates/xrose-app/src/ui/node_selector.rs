@@ -112,8 +112,23 @@ impl AppView {
                             .any(|k| k == &format!("latency:{}", node.id)),
                     self.lang(),
                 );
+                let tcp_only = snapshot.model.node_udp_relay_capability(node)
+                    != xrose_core::model::UdpRelayCapability::Enabled
+                    || snapshot
+                        .node_health
+                        .get(&node.id)
+                        .and_then(|v| v.reachability.as_ref())
+                        .is_some_and(|r| {
+                            r.udp_stun.status
+                                == xrose_core::runtime::health::ReachabilityCheckStatus::Blocked
+                        });
+                let udp_tag = if tcp_only {
+                    self.tr(" · 仅 TCP", " · TCP only")
+                } else {
+                    SharedString::default()
+                };
                 choices.push(Choice {
-                    label: format!("{name}  {delay}").into(),
+                    label: format!("{name}{udp_tag}  {delay}").into(),
                     checked: selected.is_some_and(|n| n.id == node.id),
                     command: (!automatic
                         && group.enabled

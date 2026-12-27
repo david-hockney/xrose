@@ -5,7 +5,7 @@ pub(crate) struct TrayWindowState {
     page: Page,
     settings_tab: SettingsTab,
     network_advanced_open: bool,
-    page_inputs: [SharedString; 12],
+    page_inputs: [SharedString; 13],
     hide_ips: bool,
     hide_traffic_chart: bool,
     node_sort: super::NodeSort,
@@ -31,7 +31,7 @@ pub(crate) struct TrayWindowState {
 impl AppView {
     // The two windows have different focus and input subscriptions. Carry the text
     // across in memory and let GPUI bind the new controls to their own window.
-    fn page_inputs(&self) -> [&Entity<InputState>; 12] {
+    fn page_inputs(&self) -> [&Entity<InputState>; 13] {
         [
             &self.node_search,
             &self.connection_search,
@@ -41,6 +41,7 @@ impl AppView {
             &self.lan_port_input,
             &self.lan_user_input,
             &self.lan_password_input,
+            &self.outbound_interface_input,
             &self.domestic_urltest_input,
             &self.overseas_urltest_input,
             &self.update_agent_input,

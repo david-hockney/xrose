@@ -118,6 +118,8 @@ fn main() {
 
     #[cfg(target_os = "macos")]
     let _proxy_observer = service.observe_system_proxy();
+    #[cfg(target_os = "macos")]
+    let _uplink_observer = service.observe_uplink_interface();
     let theme_mode = service.settings().theme;
     window_effects::set_follow_system(matches!(theme_mode, ThemeMode::System));
     let start_minimized =

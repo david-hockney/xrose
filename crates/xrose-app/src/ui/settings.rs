@@ -10,7 +10,8 @@ use gpui_kit::*;
 use xrose_core::model::CoreKind;
 use xrose_core::service::ToastLevel;
 use xrose_core::settings::{
-    BackdropStyle, HttpLatencyMode, Language, LogLevel, MotionMode, Settings, ThemeMode,
+    BackdropStyle, HttpLatencyMode, Language, LogLevel, MotionMode, OutboundInterfaceMode,
+    Settings, ThemeMode,
 };
 use xrose_core::system::CheckLevel;
 
@@ -162,6 +163,132 @@ impl AppView {
         let lang = self.lang();
         let lan_account = self.lan_account_input(cx);
         let lan_port = valid_port(self.lan_port_input.read(cx).value().as_ref());
+        let outbound_iface_raw = self.outbound_interface_input.read(cx).value();
+        let outbound_iface_trimmed = outbound_iface_raw.trim().to_string();
+        let outbound_iface_valid =
+            xrose_core::system::network::is_valid_interface_name(&outbound_iface_trimmed);
+        let outbound_iface_dirty = outbound_iface_trimmed != settings.outbound_interface.trim();
+        let outbound_iface_mode_idx = match settings.outbound_interface_mode {
+            OutboundInterfaceMode::Auto => 0,
+            OutboundInterfaceMode::SystemRouting => 1,
+            OutboundInterfaceMode::Manual => 2,
+        };
+        let (outbound_desc_zh, outbound_desc_en) = match settings.outbound_interface_mode {
+            OutboundInterfaceMode::Auto => (
+                "自动识别默认出口网卡；macOS PPPoE 拨号环境下自动绑定主接口",
+                "Auto-detect the default egress interface; macOS PPPoE binds the primary interface automatically",
+            ),
+            OutboundInterfaceMode::SystemRouting => (
+                "关闭网卡自动绑定并跟随系统路由表；开启 TUN 时建议使用「自动」或「指定网卡」",
+                "Disable automatic binding and follow the OS routing table; prefer Auto or Manual with TUN",
+            ),
+            OutboundInterfaceMode::Manual => (
+                "禁用自动探测并绑定到指定网卡名（如 ppp0、en0、eth0、Wi-Fi）",
+                "Disable auto-detection and bind outbounds to a specific interface name (e.g. ppp0, en0, eth0, Wi-Fi)",
+            ),
+        };
+        let outbound_interface_row = setting_row(
+            p,
+            self.tr("出站网卡", "Outbound interface"),
+            with_reload_note(lang, settings.hot_reload, outbound_desc_zh, outbound_desc_en),
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    ChoiceGroup::new(
+                        "outbound-interface-mode",
+                        vec![
+                            self.tr("自动", "Auto"),
+                            self.tr("系统路由", "System routing"),
+                            self.tr("指定网卡", "Manual"),
+                        ],
+                        outbound_iface_mode_idx,
+                    )
+                    .on_change(cx.listener(|this, index: &usize, _, cx| {
+                        let mode = match *index {
+                            1 => OutboundInterfaceMode::SystemRouting,
+                            2 => OutboundInterfaceMode::Manual,
+                            _ => OutboundInterfaceMode::Auto,
+                        };
+                        let typed = this
+                            .outbound_interface_input
+                            .read(cx)
+                            .value()
+                            .trim()
+                            .to_string();
+                        this.modify_settings(cx, |s| {
+                            s.outbound_interface_mode = mode;
+                            if mode == OutboundInterfaceMode::Manual
+                                && xrose_core::system::network::is_valid_interface_name(&typed)
+                            {
+                                s.outbound_interface = typed;
+                            }
+                        });
+                    })),
+                )
+                .when(
+                    settings.outbound_interface_mode == OutboundInterfaceMode::Manual,
+                    |col| {
+                        col.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .w(px(super::theme::SETTING_LABEL_WIDTH * 1.5))
+                                                .child(Input::new(&self.outbound_interface_input)),
+                                        )
+                                        .when(outbound_iface_dirty, |d| {
+                                            d.child(
+                                                Button::new("save-outbound-interface")
+                                                    .primary()
+                                                    .label(self.tr("应用", "Apply"))
+                                                    .disabled(!outbound_iface_valid)
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            let next = this
+                                                                .outbound_interface_input
+                                                                .read(cx)
+                                                                .value()
+                                                                .trim()
+                                                                .to_string();
+                                                            if xrose_core::system::network::is_valid_interface_name(&next) {
+                                                                this.outbound_interface_input
+                                                                    .update(cx, |state, cx| {
+                                                                        state.set_value(
+                                                                            next.clone(),
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    });
+                                                                this.modify_settings(cx, |s| {
+                                                                    s.outbound_interface = next;
+                                                                });
+                                                            }
+                                                        },
+                                                    )),
+                                            )
+                                        }),
+                                )
+                                .when(!outbound_iface_valid, |d| {
+                                    d.child(div().text_xs().text_color(p.danger_text).child(
+                                        self.tr(
+                                            "请输入有效的网卡名称，例如 ppp0 或 en0",
+                                            "Enter a valid interface name, e.g. ppp0 or en0",
+                                        ),
+                                    ))
+                                }),
+                        )
+                    },
+                ),
+        );
         let latency_mode_row = setting_row(
             p,
             self.tr("延迟测速口径", "Latency mode"),
@@ -217,6 +344,8 @@ impl AppView {
             cx,
         );
         div().flex().flex_col().gap_3()
+            .child(outbound_interface_row)
+            .child(divider(p))
             .child(latency_mode_row)
             .child(domestic_row)
             .child(overseas_row)

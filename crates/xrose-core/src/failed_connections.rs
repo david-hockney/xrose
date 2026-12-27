@@ -1308,6 +1308,28 @@ impl FailedConnectionTracker {
                 return;
             }
 
+            if let Some((out_type, out_tag, err)) = parse_singbox_listen_packet_error(rest) {
+                if is_ignorable_close_error(err) {
+                    return;
+                }
+                if let Some(mut ctx) = cid.and_then(|id| self.singbox_contexts.get(id)).cloned() {
+                    if !out_type.is_empty() {
+                        ctx.outbound_type = out_type.to_owned();
+                    }
+                    if !out_tag.is_empty() {
+                        ctx.outbound_tag = out_tag.to_owned();
+                    }
+                    ctx.network = "udp".into();
+                    let kind = if is_rejected_error(err) {
+                        FailureKind::Rejected
+                    } else {
+                        classify_dial_error(err)
+                    };
+                    self.emit_context_failure(&ctx, kind, err, body, model, now);
+                }
+                return;
+            }
+
             if let Some(err) = rest
                 .strip_prefix("connection download closed: ")
                 .or_else(|| rest.strip_prefix("connection upload closed: "))
@@ -2112,6 +2134,14 @@ fn parse_singbox_open_connection_error(rest: &str) -> Option<(&str, &str, &str, 
     Some((dst.trim(), out_type, out_tag, err.trim()))
 }
 
+fn parse_singbox_listen_packet_error(rest: &str) -> Option<(&str, &str, &str)> {
+    let after = rest.strip_prefix("listen packet connection using ")?;
+    let (out_spec, err) = after.split_once(": ")?;
+    let out_spec = out_spec.strip_prefix("outbound/").unwrap_or(out_spec);
+    let (out_type, out_tag) = parse_typed_tag(out_spec);
+    Some((out_type, out_tag, err.trim()))
+}
+
 fn parse_singbox_process_conn_error(rest: &str) -> Option<(&str, &str)> {
     let after = rest
         .strip_prefix("process connection from ")
@@ -2232,6 +2262,8 @@ fn classify_dial_error(err: &str) -> FailureKind {
     }
     if lower.contains("connection refused")
         || lower.contains("no route to host")
+        || lower.contains("no route to internet")
+        || lower.contains("missing default interface")
         || lower.contains("network is unreachable")
         || lower.contains("host is unreachable")
         || lower.contains("cannot assign requested address")
@@ -2293,7 +2325,10 @@ fn human_failure_summary(kind: FailureKind, raw_err: &str) -> String {
             }
         }
         FailureKind::Unreachable => {
-            if lower.contains("refused") {
+            if lower.contains("missing default interface") || lower.contains("no route to internet")
+            {
+                "无法识别默认出站网卡（可在设置 → 网络与代理 → 高级设置中手动指定）".into()
+            } else if lower.contains("refused") {
                 "目标拒绝连接（Connection refused）".into()
             } else if lower.contains("unreachable") || lower.contains("no route") {
                 "目标网络不可达".into()
@@ -2313,7 +2348,13 @@ fn human_failure_summary(kind: FailureKind, raw_err: &str) -> String {
         FailureKind::TlsError => "TLS 握手或证书校验失败".into(),
         FailureKind::Stalled => "连接建立后长时间无下行返回".into(),
         FailureKind::Rejected => "被当前路由或拦截规则拒绝".into(),
-        FailureKind::Other => "连接建立或传输失败".into(),
+        FailureKind::Other => {
+            if lower.contains("socks5") && lower.contains("request rejected") {
+                "SOCKS5 服务器拒绝 UDP 转发（不支持 UDP ASSOCIATE）".into()
+            } else {
+                "连接建立或传输失败".into()
+            }
+        }
     }
 }
 
@@ -2826,5 +2867,37 @@ mod tests {
         let snap = tracker.snapshot(605);
         assert_eq!(snap.records.len(), 1);
         assert_eq!(snap.records[0].process_name, "Browser");
+    }
+
+    #[test]
+    fn singbox_listen_packet_socks5_rejection_and_missing_default_interface_are_recorded() {
+        let model = demo_model();
+        let mut tracker = FailedConnectionTracker::new();
+        for line in [
+            "INFO[0020] [701 0ms] inbound/tun[tun-in]: inbound packet connection to 203.0.113.53:53",
+            "ERROR[0020] [701 4ms] connection: listen packet connection using outbound/socks[node-chain_fixture]: socks5: request rejected, code=9",
+        ] {
+            tracker.observe_log_line(CoreKind::SingBox, line, &model, 700);
+        }
+        let snap = tracker.snapshot(700);
+        assert_eq!(snap.records.len(), 1);
+        assert_eq!(snap.records[0].network, "udp");
+        assert_eq!(snap.records[0].destination_ip, "203.0.113.53");
+        assert!(snap.records[0].reason_summary.contains("UDP ASSOCIATE"));
+
+        tracker.observe_log_line(
+            CoreKind::SingBox,
+            "ERROR[0021] [702 1ms] connection: open connection to example.com:443 using outbound/direct[direct]: dial tcp 203.0.113.80:443: no route to internet",
+            &model,
+            705,
+        );
+        let snap = tracker.snapshot(705);
+        let route_err = snap
+            .records
+            .iter()
+            .find(|r| r.domain == "example.com")
+            .expect("no route to internet failure recorded");
+        assert_eq!(route_err.failure_kind, FailureKind::Unreachable);
+        assert!(route_err.reason_summary.contains("默认出站网卡"));
     }
 }

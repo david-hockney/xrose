@@ -659,6 +659,7 @@ pub struct AppView {
     lan_port_input: Entity<InputState>,
     lan_user_input: Entity<InputState>,
     lan_password_input: Entity<InputState>,
+    outbound_interface_input: Entity<InputState>,
     domestic_urltest_input: Entity<InputState>,
     overseas_urltest_input: Entity<InputState>,
     update_proxy_input: Entity<InputState>,
@@ -869,6 +870,11 @@ impl AppView {
                 )
                 .default_value("https://www.gstatic.com/generate_204")
         });
+        let outbound_interface_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("ppp0 / en0")
+                .default_value(snapshot.settings.outbound_interface.clone())
+        });
         let domestic_urltest_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(xrose_core::settings::DEFAULT_DOMESTIC_URLTEST_URL)
@@ -879,7 +885,11 @@ impl AppView {
                 .placeholder(xrose_core::settings::DEFAULT_OVERSEAS_URLTEST_URL)
                 .default_value(snapshot.settings.urltest_url.clone())
         });
-        for input in [&domestic_urltest_input, &overseas_urltest_input] {
+        for input in [
+            &outbound_interface_input,
+            &domestic_urltest_input,
+            &overseas_urltest_input,
+        ] {
             cx.subscribe(input, |_, _, event, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
@@ -1030,6 +1040,7 @@ impl AppView {
             lan_port_input,
             lan_user_input,
             lan_password_input,
+            outbound_interface_input,
             domestic_urltest_input,
             overseas_urltest_input,
             update_proxy_input,

@@ -315,7 +315,8 @@ fn collect_core_findings(
         settings,
         service.paths().data_dir.clone(),
         service.paths().runtime_dir.clone(),
-    );
+    )
+    .with_host_defaults();
     ctx.mesh = service.core_manager().mesh_plan();
     ctx.mesh_exit = service.core_manager().mesh_exit_runtime();
     match adapters::adapter_for(core).compile(model, settings, &ctx) {

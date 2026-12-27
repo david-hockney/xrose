@@ -49,6 +49,8 @@ impl AppService {
         else {
             return;
         };
+        let interface_policy =
+            crate::runtime::probe::ProbeInterfacePolicy::from_settings(&self.settings());
         let active = self.tray_probe_target();
         let service = self.clone();
         self.spawn(async move {
@@ -64,8 +66,14 @@ impl AppService {
                 };
                 let result = match service.http_probe_route(&target, core) {
                     Ok(current) if current == route => {
-                        crate::runtime::probe::download_route(&binary, core, &route, bypass_tun)
-                            .await
+                        crate::runtime::probe::download_route(
+                            &binary,
+                            core,
+                            &route,
+                            bypass_tun,
+                            &interface_policy,
+                        )
+                        .await
                     }
                     _ => Err(Error::other("出口配置已更改，请重新进行吞吐测速")),
                 };
@@ -243,6 +251,8 @@ impl AppService {
         };
         let count = targets.len();
         let settings = self.settings();
+        let interface_policy =
+            crate::runtime::probe::ProbeInterfacePolicy::from_settings(&settings);
         let overseas_url = settings.urltest_url;
         let domestic_url = settings.domestic_urltest_url;
         let latency_mode = settings.http_latency_mode;
@@ -254,6 +264,7 @@ impl AppService {
                 .map(|(target, route)| {
                     let service = service.clone();
                     let binary = binary.clone();
+                    let interface_policy = interface_policy.clone();
                     let url = if matches!(target, HttpTestTarget::Direct) {
                         domestic_url.clone()
                     } else {
@@ -278,6 +289,7 @@ impl AppService {
                                     &url,
                                     bypass_tun,
                                     latency_mode,
+                                    &interface_policy,
                                 )
                                 .await
                             }
@@ -361,6 +373,8 @@ impl AppService {
         };
         let count = targets.len();
         let settings = self.settings();
+        let interface_policy =
+            crate::runtime::probe::ProbeInterfacePolicy::from_settings(&settings);
         let overseas_url = settings.urltest_url;
         let domestic_url = settings.domestic_urltest_url;
         let latency_mode = settings.http_latency_mode;
@@ -372,6 +386,7 @@ impl AppService {
                 .map(|(target, route)| {
                     let service = service.clone();
                     let binary = binary.clone();
+                    let interface_policy = interface_policy.clone();
                     let url = if matches!(target, HttpTestTarget::Direct) {
                         domestic_url.clone()
                     } else {
@@ -398,6 +413,7 @@ impl AppService {
                                     force_refresh,
                                     Some(&url),
                                     latency_mode,
+                                    &interface_policy,
                                     move |ip| {
                                         store
                                             .get_cached_reachability(ip, 6 * 3600, now_unix())

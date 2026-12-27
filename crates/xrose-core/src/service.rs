@@ -3829,6 +3829,8 @@ impl AppService {
             self.set_busy(&format!("latency:{}", node.id), true);
         }
         let latency_mode = settings.http_latency_mode;
+        let interface_policy =
+            crate::runtime::probe::ProbeInterfacePolicy::from_settings(&settings);
         let target = self.tray_probe_target();
         let service = self.clone();
         self.spawn(async move {
@@ -3837,6 +3839,7 @@ impl AppService {
                 .map(|node| {
                     let service = service.clone();
                     let binary = binary.clone();
+                    let interface_policy = interface_policy.clone();
                     let url = settings.urltest_url.clone();
                     async move {
                         let result = if let Some(binary) = binary {
@@ -3854,6 +3857,7 @@ impl AppService {
                                     &url,
                                     bypass_tun,
                                     latency_mode,
+                                    &interface_policy,
                                 )
                                 .await
                                 {
@@ -3989,6 +3993,8 @@ impl AppService {
         if let Some((first_id, _)) = routes.first() {
             self.set_busy(&format!("download:{first_id}"), true);
         }
+        let interface_policy =
+            crate::runtime::probe::ProbeInterfacePolicy::from_settings(&settings);
         let target = self.tray_probe_target();
         let service = self.clone();
         self.spawn(async move {
@@ -4003,8 +4009,14 @@ impl AppService {
                 } else {
                     None
                 };
-                let result =
-                    crate::runtime::probe::download_route(&binary, core, &route, bypass_tun).await;
+                let result = crate::runtime::probe::download_route(
+                    &binary,
+                    core,
+                    &route,
+                    bypass_tun,
+                    &interface_policy,
+                )
+                .await;
                 service.record_proxy_probe(target.as_ref(), &node_id, result.is_ok());
                 let (entry, err_stage) = match result {
                     Ok(entry) => {
@@ -4386,7 +4398,8 @@ impl AppService {
                 settings,
                 self.inner.paths.data_dir.clone(),
                 self.inner.paths.runtime_dir.clone(),
-            );
+            )
+            .with_host_defaults();
             ctx.mesh_exit = self.inner.core.mesh_exit_runtime();
             let compiled = crate::adapters::adapter_for(settings.core)
                 .compile(model, settings, &ctx)
@@ -4668,7 +4681,8 @@ impl AppService {
             &settings,
             self.inner.paths.data_dir.clone(),
             self.inner.paths.runtime_dir.clone(),
-        );
+        )
+        .with_host_defaults();
         ctx.mesh_exit = self.inner.core.mesh_exit_runtime();
         ctx.mesh = self.inner.core.mesh_plan();
         crate::adapters::adapter_for(settings.core)
@@ -4989,7 +5003,8 @@ impl AppService {
                 &settings,
                 service.inner.paths.data_dir.clone(),
                 service.inner.paths.runtime_dir.clone(),
-            );
+            )
+            .with_host_defaults();
             ctx.mesh_exit = service.inner.core.mesh_exit_runtime();
             ctx.mesh = service.inner.core.mesh_plan();
             if let Err(err) =

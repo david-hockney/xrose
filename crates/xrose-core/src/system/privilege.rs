@@ -2009,9 +2009,13 @@ mod platform {
         Ok(out)
     }
 
-    /// Maps the default-route interface (`en0`) to the networksetup service
-    /// name (`Wi-Fi`) by parsing `networksetup -listnetworkserviceorder`.
+    /// Maps the active primary interface to the `networksetup` service name
+    /// (`Wi-Fi`, `PPPoE`, etc.), preferring macOS `SCDynamicStore` and falling
+    /// back to `route` + `networksetup -listnetworkserviceorder`.
     fn primary_service() -> Result<String> {
+        if let Some(service) = crate::system::network::primary_service_name() {
+            return Ok(service);
+        }
         let route = run("route", &["-n", "get", "default"])?;
         let interface = route
             .lines()
@@ -2020,22 +2024,40 @@ mod platform {
             .filter(|value| !value.is_empty())
             .ok_or_else(|| Error::other("找不到默认路由接口"))?;
         let order = run("networksetup", &["-listnetworkserviceorder"])?;
+        service_for_device(&order, interface).ok_or_else(|| {
+            Error::other(format!(
+                "找不到接口 {interface} 对应的网络服务，请手动设置 DNS"
+            ))
+        })
+    }
+
+    pub(super) fn service_for_device(order: &str, interface: &str) -> Option<String> {
         let mut current: Option<String> = None;
         for line in order.lines() {
             let line = line.trim();
-            if let Some(rest) = line.strip_prefix('(') {
-                if let Some((_, name)) = rest.split_once(") ") {
-                    current = Some(name.trim().to_string());
+            if let Some((_, after)) = line.split_once("Device:") {
+                let device = after
+                    .trim()
+                    .trim_end_matches(')')
+                    .split([',', ')', ' '])
+                    .next()
+                    .unwrap_or_default()
+                    .trim();
+                if device == interface
+                    && let Some(service) = current
+                {
+                    return Some(service);
                 }
-            } else if line.contains("Device:") && line.contains(interface) {
-                if let Some(service) = current {
-                    return Ok(service);
+            } else if let Some(rest) = line.strip_prefix('(')
+                && let Some((_, name)) = rest.split_once(") ")
+            {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() {
+                    current = Some(trimmed.to_string());
                 }
             }
         }
-        Err(Error::other(format!(
-            "找不到接口 {interface} 对应的网络服务，请手动设置 DNS"
-        )))
+        None
     }
 
     fn run(program: &str, args: &[&str]) -> Result<String> {
@@ -2864,5 +2886,34 @@ mod tests {
             join_windows_args(&args),
             r#"--update-helper --helper-error-file "C:\Temp Dir\xrose-helper-err-1234.txt" "value with \"quote\" and trailing\\""#
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_service_for_device_matches_exact_device_token() {
+        let sample = "\
+An asterisk (*) denotes that a network service is disabled.
+(1) USB 10/100/1000 LAN
+(Hardware Port: USB 10/100/1000 LAN, Device: en10)
+
+(2) Wi-Fi
+(Hardware Port: Wi-Fi, Device: en1)
+
+(3) PPPoE
+(Hardware Port: PPPoE, Device: ppp0)
+";
+        assert_eq!(
+            platform::service_for_device(sample, "en1").as_deref(),
+            Some("Wi-Fi")
+        );
+        assert_eq!(
+            platform::service_for_device(sample, "en10").as_deref(),
+            Some("USB 10/100/1000 LAN")
+        );
+        assert_eq!(
+            platform::service_for_device(sample, "ppp0").as_deref(),
+            Some("PPPoE")
+        );
+        assert_eq!(platform::service_for_device(sample, "en0"), None);
     }
 }

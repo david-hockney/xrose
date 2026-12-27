@@ -257,6 +257,10 @@ pub struct CompileContext {
     /// Optional local sing-box daemon gRPC API listener (`(port, bearer_secret)`)
     /// used for live VPN status and interactive / SSO auth challenges.
     pub(crate) vpn_api: Option<(u16, String)>,
+    /// Host-detected point-to-point primary uplink (e.g. macOS PPPoE `ppp0`)
+    /// used in `OutboundInterfaceMode::Auto` when core auto-detection cannot
+    /// select the interface.
+    pub auto_default_interface: Option<String>,
     pub data_dir: PathBuf,
     pub runtime_dir: PathBuf,
     pub api_port: u16,
@@ -274,6 +278,7 @@ impl CompileContext {
             mesh_exit: None,
             mesh_transport: false,
             vpn_api: None,
+            auto_default_interface: None,
             data_dir,
             runtime_dir,
             api_port: settings.api_port,
@@ -286,6 +291,81 @@ impl CompileContext {
 
     pub fn rule_set_path(&self, tag: &str) -> PathBuf {
         self.data_dir.join("rulesets").join(format!("{tag}.srs"))
+    }
+
+    /// Populates host-derived runtime defaults (such as macOS PPPoE primary
+    /// interface fallback) for live compilation and CLI runs.
+    pub fn with_host_defaults(mut self) -> Self {
+        self.auto_default_interface = crate::system::network::auto_fallback_default_interface();
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ResolvedOutboundInterface {
+    /// Let the core detect the default network interface automatically.
+    AutoDetect,
+    /// Disable automatic interface binding and rely on the OS routing table.
+    SystemRouting,
+    /// Disable automatic detection and bind outbound sockets to a specific interface.
+    Explicit(String),
+}
+
+pub(crate) fn resolve_outbound_interface(
+    settings: &Settings,
+    ctx: &CompileContext,
+    warnings: &mut Vec<String>,
+) -> ResolvedOutboundInterface {
+    use crate::settings::OutboundInterfaceMode;
+    let auto_fallback = || {
+        ctx.auto_default_interface
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && crate::system::network::is_valid_interface_name(s))
+            .map(|iface| ResolvedOutboundInterface::Explicit(iface.to_owned()))
+            .unwrap_or(ResolvedOutboundInterface::AutoDetect)
+    };
+    match settings.outbound_interface_mode {
+        OutboundInterfaceMode::Auto => auto_fallback(),
+        OutboundInterfaceMode::SystemRouting => ResolvedOutboundInterface::SystemRouting,
+        OutboundInterfaceMode::Manual => {
+            let iface = settings.outbound_interface.trim();
+            if crate::system::network::is_valid_interface_name(iface) {
+                ResolvedOutboundInterface::Explicit(iface.to_owned())
+            } else {
+                warnings.push("已选择指定出站网卡但未填写有效网卡名，已回退为自动探测".into());
+                auto_fallback()
+            }
+        }
+    }
+}
+
+/// Warns when TUN mode is active and the selected default proxy node/chain is
+/// statically known to be TCP-only (cannot forward UDP datagrams).
+pub(crate) fn active_proxy_tun_udp_warning(
+    model: &AppModel,
+    has_tun: bool,
+    warnings: &mut Vec<String>,
+) {
+    if !has_tun || model.work_mode != WorkMode::Proxy {
+        return;
+    }
+    let Some(group) = model
+        .default_group_id()
+        .and_then(|id| model.group(&id))
+        .filter(|g| g.enabled && g.manually_selectable())
+    else {
+        return;
+    };
+    let Some(node) = group.active_node().and_then(|id| model.node(id)) else {
+        return;
+    };
+    let capability = model.node_udp_relay_capability(node);
+    if capability != crate::model::UdpRelayCapability::Enabled {
+        warnings.push(format!(
+            "TUN 模式下当前选中的出站“{}”不支持 UDP 转发（QUIC、WebRTC、NTP 等 UDP 流量将无法通过该出站）；可更换支持 UDP 的节点，或在路由中为 UDP 流量单独指定支持 UDP 的出站组",
+            node.name
+        ));
     }
 }
 

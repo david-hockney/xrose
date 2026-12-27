@@ -655,7 +655,8 @@ fn compile(args: &[String]) -> Result<(), String> {
         eprintln!("警告：{issue}");
     }
     let paths = service.paths();
-    let ctx = CompileContext::new(&settings, paths.data_dir.clone(), paths.runtime_dir.clone());
+    let ctx = CompileContext::new(&settings, paths.data_dir.clone(), paths.runtime_dir.clone())
+        .with_host_defaults();
     let compiled = adapters::adapter_for(core)
         .compile(&model, &settings, &ctx)
         .map_err(|e| e.to_string())?;

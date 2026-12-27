@@ -10,7 +10,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use xrose_core::model::{Node, Transport};
+use xrose_core::model::{Node, Transport, UdpRelayCapability};
 use xrose_core::runtime::health::{
     DimBreakdown, HealthDim, NodeHealthView, ReachabilityCheckStatus, ReachabilityReport,
     ServiceCheckResult,
@@ -37,6 +37,7 @@ pub(super) struct DetailPanelProps<'a> {
     pub chain_subtitle: Option<&'a str>,
     pub location: Option<&'a NodeLocation>,
     pub health: Option<&'a NodeHealthView>,
+    pub udp_capability: UdpRelayCapability,
     pub vpn_runtime: Option<&'a VpnEndpointRuntime>,
     pub vpn_auth_busy: bool,
     pub selected: bool,
@@ -319,8 +320,20 @@ fn build_info_items(props: &DetailPanelProps<'_>) -> Vec<InfoItem> {
                 mono: false,
             },
             InfoItem {
-                label: tr(lang, "所属出站组", "Outbound groups"),
-                value: props.group_summary.clone(),
+                label: tr(lang, "UDP / 出站组", "UDP / Outbound groups"),
+                value: format!(
+                    "{} · {}",
+                    format_udp_status(
+                        props.udp_capability,
+                        props
+                            .health
+                            .and_then(|h| h.reachability.as_ref())
+                            .map(|r| r.udp_stun.status),
+                        lang,
+                    ),
+                    props.group_summary
+                )
+                .into(),
                 mono: false,
             },
         ];
@@ -378,7 +391,14 @@ fn build_info_items(props: &DetailPanelProps<'_>) -> Vec<InfoItem> {
         label: tr(lang, "UDP / 出站组", "UDP / Outbound groups"),
         value: format!(
             "{} · {}",
-            format_udp_status(props.node, lang),
+            format_udp_status(
+                props.udp_capability,
+                props
+                    .health
+                    .and_then(|h| h.reachability.as_ref())
+                    .map(|r| r.udp_stun.status),
+                lang,
+            ),
             props.group_summary
         )
         .into(),
@@ -426,10 +446,20 @@ fn build_info_items(props: &DetailPanelProps<'_>) -> Vec<InfoItem> {
     items
 }
 
-fn format_udp_status(node: &Node, lang: Language) -> SharedString {
-    use xrose_core::model::UdpRelayCapability;
-    match node.udp_relay_capability() {
-        UdpRelayCapability::Enabled => tr(lang, "UDP 开启", "UDP on"),
+fn format_udp_status(
+    capability: UdpRelayCapability,
+    stun_status: Option<ReachabilityCheckStatus>,
+    lang: Language,
+) -> SharedString {
+    match capability {
+        UdpRelayCapability::Enabled => match stun_status {
+            Some(ReachabilityCheckStatus::Blocked) => tr(
+                lang,
+                "UDP 不可用（实测失败）",
+                "UDP unavailable (probe failed)",
+            ),
+            _ => tr(lang, "UDP 开启", "UDP on"),
+        },
         UdpRelayCapability::Disabled => tr(lang, "UDP 关闭", "UDP off"),
         UdpRelayCapability::ProtocolUnsupported => {
             tr(lang, "仅 TCP（不支持 UDP）", "TCP only (no UDP)")
@@ -1460,21 +1490,38 @@ mod tests {
         let mut ssh = Node::new("SSH", Protocol::Ssh, "203.0.113.10", 22);
         ssh.udp = true;
         assert_eq!(
-            super::format_udp_status(&ssh, Language::Zh),
+            super::format_udp_status(ssh.udp_relay_capability(), None, Language::Zh),
             "仅 TCP（不支持 UDP）"
         );
 
         let mut socks = Node::new("SOCKS", Protocol::Socks, "127.0.0.1", 1080);
-        assert_eq!(super::format_udp_status(&socks, Language::Zh), "UDP 开启");
+        assert_eq!(
+            super::format_udp_status(socks.udp_relay_capability(), None, Language::Zh),
+            "UDP 开启"
+        );
+        assert_eq!(
+            super::format_udp_status(
+                socks.udp_relay_capability(),
+                Some(super::ReachabilityCheckStatus::Blocked),
+                Language::Zh
+            ),
+            "UDP 不可用（实测失败）"
+        );
         socks.udp = false;
-        assert_eq!(super::format_udp_status(&socks, Language::Zh), "UDP 关闭");
+        assert_eq!(
+            super::format_udp_status(socks.udp_relay_capability(), None, Language::Zh),
+            "UDP 关闭"
+        );
 
         let mut naive = Node::new("Naive", Protocol::Naive, "203.0.113.11", 443);
         assert_eq!(
-            super::format_udp_status(&naive, Language::Zh),
+            super::format_udp_status(naive.udp_relay_capability(), None, Language::Zh),
             "UDP 未生效（需开启 UoT）"
         );
         naive.udp_over_tcp = true;
-        assert_eq!(super::format_udp_status(&naive, Language::Zh), "UDP 开启");
+        assert_eq!(
+            super::format_udp_status(naive.udp_relay_capability(), None, Language::Zh),
+            "UDP 开启"
+        );
     }
 }

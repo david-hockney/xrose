@@ -2144,7 +2144,8 @@ pub(crate) async fn create_plan(
         &candidate_settings,
         service.paths().data_dir.clone(),
         service.paths().runtime_dir.clone(),
-    );
+    )
+    .with_host_defaults();
     match adapters::adapter_for(candidate_settings.core).compile(
         &candidate_model,
         &candidate_settings,

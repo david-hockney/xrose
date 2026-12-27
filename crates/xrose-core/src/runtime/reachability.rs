@@ -86,6 +86,7 @@ where
         force_refresh,
         latency_url,
         latency_mode,
+        &crate::runtime::probe::ProbeInterfacePolicy::default(),
         lookup_cached,
     )
     .await
@@ -101,12 +102,13 @@ pub(crate) async fn probe_reachability_route<F>(
     force_refresh: bool,
     latency_url: Option<&str>,
     latency_mode: HttpLatencyMode,
+    interface_policy: &crate::runtime::probe::ProbeInterfacePolicy,
     lookup_cached: F,
 ) -> Result<ReachabilityOutcome>
 where
     F: FnOnce(&str) -> Option<ReachabilityReport>,
 {
-    let probe = Probe::start_route(binary, core, route, bypass_tun).await?;
+    let probe = Probe::start_route(binary, core, route, bypass_tun, interface_policy).await?;
     let request_timeout = route.latency_timeout();
     let udp_timeout = if route.hop_count() > 1 {
         Duration::from_secs(6)

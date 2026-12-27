@@ -401,7 +401,8 @@ impl CoreManager {
             settings,
             self.paths.data_dir.clone(),
             self.paths.runtime_dir.clone(),
-        );
+        )
+        .with_host_defaults();
         ctx.core_version = detected_version;
         ctx.vpn_api = allocate_vpn_api(model, core, ctx.core_version.as_ref())?;
         ctx.mesh = self.mesh.lock().clone();
@@ -810,7 +811,8 @@ impl CoreManager {
             &old.settings,
             self.paths.data_dir.clone(),
             self.paths.runtime_dir.clone(),
-        );
+        )
+        .with_host_defaults();
         ctx.mesh = plan.clone();
         ctx.mesh_exit = self.mesh_exit.lock().clone();
         ctx.core_version = old.compiled.core_version.clone();
@@ -955,7 +957,8 @@ impl CoreManager {
             settings,
             self.paths.data_dir.clone(),
             self.paths.runtime_dir.clone(),
-        );
+        )
+        .with_host_defaults();
         ctx.mesh = self.mesh.lock().clone();
         ctx.mesh_exit = self.mesh_exit.lock().clone();
         let bridge = self.exit_bridge.lock().clone();

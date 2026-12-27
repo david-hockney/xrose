@@ -183,6 +183,27 @@ pub fn compile_mesh(
     Ok(config)
 }
 
+/// Apply host outbound interface resolution (such as macOS PPPoE `ppp0`) to a
+/// compiled standalone Tailscale mesh configuration.
+pub(crate) fn apply_mesh_outbound_interface(
+    config: &mut Value,
+    resolved: &super::ResolvedOutboundInterface,
+) {
+    match resolved {
+        super::ResolvedOutboundInterface::AutoDetect => {}
+        super::ResolvedOutboundInterface::SystemRouting => {
+            config["route"]["auto_detect_interface"] = json!(false);
+            if let Some(route) = config["route"].as_object_mut() {
+                route.remove("default_interface");
+            }
+        }
+        super::ResolvedOutboundInterface::Explicit(interface) => {
+            config["route"]["auto_detect_interface"] = json!(false);
+            config["route"]["default_interface"] = json!(interface);
+        }
+    }
+}
+
 /// Forward exit traffic and Tailscale peer DNS to the independent local policy router.
 pub(crate) fn route_mesh_exit(config: &mut Value, bridge: &crate::mesh::ExitBridge) {
     config["outbounds"].as_array_mut().unwrap().push(json!({
@@ -754,9 +775,34 @@ impl CoreAdapter for SingBoxAdapter {
             rules.push(json!({"ip_cidr":[route.cidr],"action":"route","outbound":tag}));
         }
         rules.push(json!({"action": "sniff"}));
+        let tun_dns_tags: Vec<&str> = listeners
+            .iter()
+            .filter(|inbound| inbound.kind == InboundKind::Tun && inbound.tun.dns_hijack)
+            .map(|inbound| inbound.tag.as_str())
+            .collect();
+        let has_tun_auto_route = listeners
+            .iter()
+            .any(|inbound| inbound.kind == InboundKind::Tun && inbound.tun.auto_route);
+        let has_tun = listeners
+            .iter()
+            .any(|inbound| inbound.kind == InboundKind::Tun);
         if model.dns.enabled {
             rules.push(json!({"protocol": "dns", "action": "hijack-dns"}));
+        } else if !tun_dns_tags.is_empty() {
+            // Even when custom DNS is disabled, TUN auto_route intercepts OS DNS
+            // packets (e.g. 172.19.0.2:53 / 198.18.0.2:53). Hijack them to the
+            // local resolver so they are never forwarded to the proxy final outbound.
+            rules.push(json!({
+                "inbound": tun_dns_tags,
+                "protocol": "dns",
+                "action": "hijack-dns"
+            }));
+            warnings.push(
+                "未启用自定义 DNS，TUN 模式已自动通过本地解析器接管 DNS 查询，避免 DNS 请求被转发至代理出站"
+                    .into(),
+            );
         }
+        super::active_proxy_tun_udp_warning(model, has_tun, &mut warnings);
         let mut resolve_direct = direct && model.dns.enabled;
         for rule in model.routing.rules_for_mode(model.work_mode) {
             if let Some(value) = singbox_rule(
@@ -803,13 +849,28 @@ impl CoreAdapter for SingBoxAdapter {
             rules.push(json!({"action": "reject"}));
             final_tag = "direct".into();
         }
+        let outbound_interface = super::resolve_outbound_interface(settings, ctx, &mut warnings);
         let mut route = json!({
             "rules": rules,
             "final": final_tag,
-            "auto_detect_interface": true,
+            "auto_detect_interface": matches!(outbound_interface, super::ResolvedOutboundInterface::AutoDetect),
             // Populate connection process metadata even without process rules.
             "find_process": cfg!(any(target_os = "linux", target_os = "windows", target_os = "macos"))
         });
+        match &outbound_interface {
+            super::ResolvedOutboundInterface::AutoDetect => {}
+            super::ResolvedOutboundInterface::SystemRouting => {
+                if has_tun_auto_route {
+                    warnings.push(
+                        "已设为跟随系统路由且未指定出站网卡；开启 TUN 自动路由时可能导致流量回环，建议改用「自动」或手动指定出站网卡"
+                            .into(),
+                    );
+                }
+            }
+            super::ResolvedOutboundInterface::Explicit(iface) => {
+                route["default_interface"] = json!(iface);
+            }
+        }
         if !rule_sets_json.is_empty() {
             route["rule_set"] = json!(rule_sets_json);
         }
@@ -860,7 +921,7 @@ impl CoreAdapter for SingBoxAdapter {
             }
             vpn_rules.append(dns_section["rules"].as_array_mut().unwrap());
             dns_section["rules"] = json!(vpn_rules);
-        } else if !ctx.mesh.dns.is_empty() {
+        } else {
             route["default_domain_resolver"] = json!("local");
         }
 
@@ -872,6 +933,13 @@ impl CoreAdapter for SingBoxAdapter {
         );
         if model.dns.enabled {
             root.insert("dns".into(), dns_section);
+        } else {
+            // Provide an explicit local resolver so sing-box 1.12+ always has a
+            // valid `default_domain_resolver` and TUN `hijack-dns` works cleanly.
+            root.insert(
+                "dns".into(),
+                json!({"servers":[{"type":"local","tag":"local"}],"final":"local"}),
+            );
         }
         if !ctx.mesh.dns.is_empty() {
             let dns = root.entry("dns").or_insert_with(
@@ -1051,7 +1119,28 @@ fn compile_probe_with_inbounds(hops: &[Node], inbounds: Vec<Value>) -> Result<Va
     }))
 }
 
+pub(crate) fn apply_probe_outbound_interface(
+    config: &mut Value,
+    resolved: &super::ResolvedOutboundInterface,
+) {
+    match resolved {
+        super::ResolvedOutboundInterface::AutoDetect => {}
+        super::ResolvedOutboundInterface::SystemRouting => {
+            config["route"]["auto_detect_interface"] = json!(false);
+            if let Some(route) = config["route"].as_object_mut() {
+                route.remove("default_interface");
+            }
+        }
+        super::ResolvedOutboundInterface::Explicit(interface) => {
+            config["route"]["auto_detect_interface"] = json!(false);
+            config["route"]["default_interface"] = json!(interface);
+        }
+    }
+}
+
 pub(crate) fn bind_probe_interface(config: &mut Value, interface: &str, is_direct: bool) {
+    config["route"]["auto_detect_interface"] = json!(false);
+    config["route"]["default_interface"] = json!(interface);
     // Only bind the entry hop (the one without `detour`); sing-box rejects dial
     // fields combined with `detour`.
     let bound_outbound = config["outbounds"]
@@ -4986,5 +5075,158 @@ mod tests {
                 "outboundTag": "direct"
             })
         );
+    }
+
+    #[test]
+    fn outbound_interface_modes_and_auto_pppoe_fallback_compile_correctly() {
+        use crate::settings::OutboundInterfaceMode;
+        let (mut model, mut settings, mut ctx) = sample();
+        let tun = model
+            .inbounds
+            .iter_mut()
+            .find(|i| i.kind == InboundKind::Tun)
+            .unwrap();
+        tun.enabled = true;
+
+        // Default Auto without point-to-point fallback uses auto_detect_interface: true.
+        let default_cfg = SingBoxAdapter.compile(&model, &settings, &ctx).unwrap();
+        assert_eq!(default_cfg.json["route"]["auto_detect_interface"], true);
+        assert!(default_cfg.json["route"].get("default_interface").is_none());
+
+        // Auto with host point-to-point uplink (e.g. macOS PPPoE ppp0) binds default_interface.
+        ctx.auto_default_interface = Some("ppp0".into());
+        let pppoe_cfg = SingBoxAdapter.compile(&model, &settings, &ctx).unwrap();
+        assert_eq!(pppoe_cfg.json["route"]["auto_detect_interface"], false);
+        assert_eq!(pppoe_cfg.json["route"]["default_interface"], "ppp0");
+
+        // Manual overrides auto fallback with explicit interface.
+        settings.outbound_interface_mode = OutboundInterfaceMode::Manual;
+        settings.outbound_interface = "en0".into();
+        let manual_cfg = SingBoxAdapter.compile(&model, &settings, &ctx).unwrap();
+        assert_eq!(manual_cfg.json["route"]["auto_detect_interface"], false);
+        assert_eq!(manual_cfg.json["route"]["default_interface"], "en0");
+
+        // Blank manual warns and falls back to auto (ppp0 here).
+        settings.outbound_interface = "  ".into();
+        let blank_manual = SingBoxAdapter.compile(&model, &settings, &ctx).unwrap();
+        assert!(
+            blank_manual
+                .warnings
+                .iter()
+                .any(|w| w.contains("未填写有效网卡名"))
+        );
+        assert_eq!(blank_manual.json["route"]["auto_detect_interface"], false);
+        assert_eq!(blank_manual.json["route"]["default_interface"], "ppp0");
+
+        // SystemRouting disables auto_detect_interface, omits default_interface, and warns with TUN.
+        settings.outbound_interface_mode = OutboundInterfaceMode::SystemRouting;
+        let sys_cfg = SingBoxAdapter.compile(&model, &settings, &ctx).unwrap();
+        assert_eq!(sys_cfg.json["route"]["auto_detect_interface"], false);
+        assert!(sys_cfg.json["route"].get("default_interface").is_none());
+        assert!(sys_cfg.warnings.iter().any(|w| w.contains("流量回环")));
+    }
+
+    #[test]
+    fn disabled_dns_still_hijacks_tun_dns_and_provides_local_resolver() {
+        let (mut model, settings, ctx) = sample();
+        model.dns.enabled = false;
+
+        // Without TUN: explicit local DNS + default_domain_resolver, no extra hijack rule.
+        let proxy_only = SingBoxAdapter.compile(&model, &settings, &ctx).unwrap();
+        assert_eq!(proxy_only.json["dns"]["final"], "local");
+        assert_eq!(proxy_only.json["route"]["default_domain_resolver"], "local");
+        assert!(
+            !proxy_only.json["route"]["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["action"] == "hijack-dns")
+        );
+
+        // With TUN enabled: hijack TUN DNS so queries (e.g. 172.19.0.2:53 / 198.18.0.2:53)
+        // never leak to the proxy final outbound.
+        let tun = model
+            .inbounds
+            .iter_mut()
+            .find(|i| i.kind == InboundKind::Tun)
+            .unwrap();
+        tun.enabled = true;
+        let tun_tag = tun.tag.clone();
+        let tun_cfg = SingBoxAdapter.compile(&model, &settings, &ctx).unwrap();
+        assert_eq!(tun_cfg.json["dns"]["final"], "local");
+        assert_eq!(tun_cfg.json["route"]["default_domain_resolver"], "local");
+        let rules = tun_cfg.json["route"]["rules"].as_array().unwrap();
+        assert!(rules.iter().any(|r| {
+            r["action"] == "hijack-dns"
+                && r["protocol"] == "dns"
+                && r["inbound"] == json!([tun_tag])
+        }));
+        assert!(
+            tun_cfg
+                .warnings
+                .iter()
+                .any(|w| w.contains("TUN 模式已自动通过本地解析器接管 DNS"))
+        );
+    }
+
+    #[test]
+    fn tun_warns_when_active_proxy_chain_does_not_support_udp() {
+        let (mut model, settings, ctx) = sample();
+        let entry = model.nodes[0].id.clone();
+        let mut socks_tcp = Node::new("TCP-SOCKS", Protocol::Socks, "203.0.113.20", 1080);
+        socks_tcp.udp = false;
+        let exit_id = socks_tcp.id.clone();
+        model.add_nodes([socks_tcp]);
+        let chain = Node::new_chain(
+            "TCP-Only Chain",
+            vec![ChainHop::Node(entry), ChainHop::Node(exit_id)],
+        );
+        let chain_id = chain.id.clone();
+        model.add_nodes([chain]);
+        let group_id = model.default_group_id().unwrap();
+        model.select_node(&group_id, &chain_id);
+        let tun = model
+            .inbounds
+            .iter_mut()
+            .find(|i| i.kind == InboundKind::Tun)
+            .unwrap();
+        tun.enabled = true;
+
+        let compiled = SingBoxAdapter.compile(&model, &settings, &ctx).unwrap();
+        assert!(
+            compiled
+                .warnings
+                .iter()
+                .any(|w| w.contains("TCP-Only Chain") && w.contains("不支持 UDP 转发"))
+        );
+    }
+
+    #[test]
+    fn probe_and_mesh_interface_helpers_disable_auto_detect_and_bind_default_interface() {
+        let mut probe = compile_direct_probe(19090);
+        bind_probe_interface(&mut probe, "ppp0", true);
+        assert_eq!(probe["route"]["auto_detect_interface"], false);
+        assert_eq!(probe["route"]["default_interface"], "ppp0");
+
+        let mut non_tun_probe = compile_direct_probe(19091);
+        apply_probe_outbound_interface(
+            &mut non_tun_probe,
+            &crate::adapters::ResolvedOutboundInterface::SystemRouting,
+        );
+        assert_eq!(non_tun_probe["route"]["auto_detect_interface"], false);
+        assert!(non_tun_probe["route"].get("default_interface").is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = crate::mesh::MeshProfile {
+            provider: crate::mesh::MeshProvider::Tailscale,
+            ..Default::default()
+        };
+        let mut mesh = compile_mesh(&profile, dir.path(), 19092, "secret", (19093, "fwd")).unwrap();
+        apply_mesh_outbound_interface(
+            &mut mesh,
+            &crate::adapters::ResolvedOutboundInterface::Explicit("ppp0".into()),
+        );
+        assert_eq!(mesh["route"]["auto_detect_interface"], false);
+        assert_eq!(mesh["route"]["default_interface"], "ppp0");
     }
 }

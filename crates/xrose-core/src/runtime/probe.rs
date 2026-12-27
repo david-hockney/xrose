@@ -10,7 +10,29 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 
 use crate::error::{Error, Result};
 use crate::model::{CoreKind, Node, UdpRelayCapability};
-use crate::settings::HttpLatencyMode;
+use crate::settings::{HttpLatencyMode, OutboundInterfaceMode, Settings};
+
+/// Outbound interface policy applied to isolated probe cores.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ProbeInterfacePolicy {
+    pub mode: OutboundInterfaceMode,
+    pub manual_interface: String,
+}
+
+impl ProbeInterfacePolicy {
+    pub(crate) fn from_settings(settings: &Settings) -> Self {
+        Self {
+            mode: settings.outbound_interface_mode,
+            manual_interface: settings.outbound_interface.trim().to_string(),
+        }
+    }
+
+    fn manual(&self) -> Option<&str> {
+        (self.mode == OutboundInterfaceMode::Manual)
+            .then_some(self.manual_interface.as_str())
+            .filter(|s| crate::system::network::is_valid_interface_name(s))
+    }
+}
 
 const LATENCY_TIMEOUT: Duration = Duration::from_secs(5);
 const OUTBOUND_TIMEOUT: &str = "出站连接超时";
@@ -154,6 +176,7 @@ pub(crate) async fn resolve_probe_route(
     core: CoreKind,
     route: &ProbeRoute,
     bypass_tun: bool,
+    policy: &ProbeInterfacePolicy,
 ) -> Result<(ProbeRoute, Option<String>)> {
     let mut resolved = route.clone();
     let entry_hop = match &mut resolved {
@@ -165,8 +188,13 @@ pub(crate) async fn resolve_probe_route(
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback())
     });
-    let interface = if bypass_tun && !loopback_gateway {
-        let interface = default_uplink().await?;
+    let interface = if loopback_gateway {
+        None
+    } else if bypass_tun {
+        let interface = match policy.manual() {
+            Some(manual) => manual.to_owned(),
+            None => default_uplink().await?,
+        };
         // Resolve only the entry hop before timing the request; later hops dial
         // through the entry tunnel rather than the host TUN.
         if core == CoreKind::Xray {
@@ -199,6 +227,10 @@ pub(crate) async fn resolve_probe_route(
             }
         }
         Some(interface)
+    } else if let Some(manual) = policy.manual() {
+        Some(manual.to_owned())
+    } else if policy.mode == OutboundInterfaceMode::Auto {
+        crate::system::network::auto_fallback_default_interface()
     } else {
         None
     };
@@ -300,7 +332,14 @@ impl Probe {
         node: Option<&Node>,
         bypass_tun: bool,
     ) -> Result<Self> {
-        Self::start_route(binary, core, &ProbeRoute::from_node(node), bypass_tun).await
+        Self::start_route(
+            binary,
+            core,
+            &ProbeRoute::from_node(node),
+            bypass_tun,
+            &ProbeInterfacePolicy::default(),
+        )
+        .await
     }
 
     pub(crate) async fn start_route(
@@ -308,10 +347,11 @@ impl Probe {
         core: CoreKind,
         route: &ProbeRoute,
         bypass_tun: bool,
+        policy: &ProbeInterfacePolicy,
     ) -> Result<Self> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
-        let (target, interface) = resolve_probe_route(core, route, bypass_tun).await?;
+        let (target, interface) = resolve_probe_route(core, route, bypass_tun, policy).await?;
         let is_direct = target.is_direct();
         let mut config = match &target {
             ProbeRoute::Hops(hops) => crate::adapters::compile_probe_hops(core, hops, port)?,
@@ -323,13 +363,25 @@ impl Probe {
                     crate::adapters::xray::bind_probe_interface(&mut config, &interface);
                 }
                 CoreKind::SingBox => {
-                    crate::adapters::singbox::bind_probe_interface(
-                        &mut config,
-                        &interface,
-                        is_direct,
-                    );
+                    if bypass_tun {
+                        crate::adapters::singbox::bind_probe_interface(
+                            &mut config,
+                            &interface,
+                            is_direct,
+                        );
+                    } else {
+                        crate::adapters::singbox::apply_probe_outbound_interface(
+                            &mut config,
+                            &crate::adapters::ResolvedOutboundInterface::Explicit(interface),
+                        );
+                    }
                 }
             }
+        } else if core == CoreKind::SingBox && policy.mode == OutboundInterfaceMode::SystemRouting {
+            crate::adapters::singbox::apply_probe_outbound_interface(
+                &mut config,
+                &crate::adapters::ResolvedOutboundInterface::SystemRouting,
+            );
         }
         drop(listener);
         let client = probe_client_with_timeout(port, route.latency_timeout())?;
@@ -388,6 +440,11 @@ fn classify_probe_log_text(lower: &str) -> Option<&'static str> {
         Some("测试配置无效，请检查节点参数与内核版本")
     } else if lower.contains("address already in use") {
         Some("本地测速端口被占用")
+    } else if lower.contains("missing default interface") || lower.contains("no route to internet")
+    {
+        Some("无法识别默认出站网卡（可在设置 → 网络与代理 → 高级设置中手动指定出站网卡）")
+    } else if lower.contains("socks5") && lower.contains("request rejected") {
+        Some("SOCKS5 服务器拒绝请求（可能不支持 UDP ASSOCIATE）")
     } else if lower.contains("bind_interface")
         || (lower.contains("interface")
             && (lower.contains("not found") || lower.contains("no such")))
@@ -460,6 +517,10 @@ fn classify_probe_log_text(lower: &str) -> Option<&'static str> {
 
 /// Read the existing default uplink; this never mutates routes or interfaces.
 async fn default_uplink() -> Result<String> {
+    #[cfg(target_os = "macos")]
+    if let Some(primary) = crate::system::network::primary_interface() {
+        return Ok(primary);
+    }
     #[cfg(windows)]
     let (program, args) = (
         "powershell.exe",
@@ -494,10 +555,18 @@ async fn default_uplink() -> Result<String> {
             .ok()
             .and_then(|v| {
                 v.as_array()
-                    .and_then(|r| {
-                        r.iter()
+                    .and_then(|routes| {
+                        routes
+                            .iter()
                             .filter(|r| r.get("gateway").is_some())
                             .min_by_key(|r| r["metric"].as_u64().unwrap_or(0))
+                            .or_else(|| {
+                                // Point-to-point defaults such as PPPoE (`default dev ppp0`) omit `gateway`.
+                                routes
+                                    .iter()
+                                    .filter(|r| r.get("dev").is_some())
+                                    .min_by_key(|r| r["metric"].as_u64().unwrap_or(0))
+                            })
                     })
                     .and_then(|r| r["dev"].as_str())
                     .map(str::to_string)
@@ -568,6 +637,7 @@ pub async fn http_target_latency(
         url,
         bypass_tun,
         mode,
+        &ProbeInterfacePolicy::default(),
     )
     .await
 }
@@ -579,8 +649,9 @@ pub(crate) async fn http_route_latency(
     url: &str,
     bypass_tun: bool,
     mode: HttpLatencyMode,
+    policy: &ProbeInterfacePolicy,
 ) -> Result<u32> {
-    let probe = Probe::start_route(binary, core, route, bypass_tun).await?;
+    let probe = Probe::start_route(binary, core, route, bypass_tun, policy).await?;
     let timeout = route.latency_timeout();
     let result = measure_http_latency_inner(&probe.client, url, mode, timeout).await;
     let diagnostic = probe.stop().await;
@@ -786,8 +857,9 @@ pub(crate) async fn download_route(
     core: CoreKind,
     route: &ProbeRoute,
     bypass_tun: bool,
+    policy: &ProbeInterfacePolicy,
 ) -> Result<DownloadResult> {
-    download_route_sample(binary, core, route, bypass_tun, false).await
+    download_route_sample(binary, core, route, bypass_tun, false, policy).await
 }
 
 pub(crate) async fn download_route_sample(
@@ -796,8 +868,9 @@ pub(crate) async fn download_route_sample(
     route: &ProbeRoute,
     bypass_tun: bool,
     automatic: bool,
+    policy: &ProbeInterfacePolicy,
 ) -> Result<DownloadResult> {
-    let probe = Probe::start_route(binary, core, route, bypass_tun).await?;
+    let probe = Probe::start_route(binary, core, route, bypass_tun, policy).await?;
     let (url, duration, limit) = download_sample_spec(route.is_direct(), automatic);
     let result = measure_download(&probe.client, url, duration, limit).await;
     let diagnostic = probe.stop().await;
@@ -820,6 +893,7 @@ async fn download_target_sample(
         &ProbeRoute::from_node(node),
         bypass_tun,
         automatic,
+        &ProbeInterfacePolicy::default(),
     )
     .await
 }

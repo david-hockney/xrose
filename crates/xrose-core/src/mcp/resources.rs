@@ -1114,6 +1114,13 @@ pub(crate) fn read_resource(
                 "system_proxy": settings.system_proxy,
                 "pac_enabled": settings.pac_enabled,
                 "tun_enabled": settings.tun_enabled,
+                "tun_strict_route": settings.tun_strict_route,
+                "outbound_interface_mode": settings.outbound_interface_mode,
+                "outbound_interface": if visibility.is_masked() && !settings.outbound_interface.is_empty() {
+                    "•••".to_string()
+                } else {
+                    settings.outbound_interface.clone()
+                },
                 "hot_reload": settings.hot_reload,
                 "log_level": settings.log_level,
                 "privacy_mode": settings.privacy_mode,

@@ -190,26 +190,61 @@ impl AppModel {
     }
 
     fn node_can_relay_udp_for_entry(&self, node: &Node) -> bool {
+        self.node_udp_relay_capability(node) == UdpRelayCapability::Enabled
+    }
+
+    /// Effective UDP relay capability of any node, resolving multi-hop proxy
+    /// chains (including outbound-group entry hops) from the landing hop back.
+    pub fn node_udp_relay_capability(&self, node: &Node) -> UdpRelayCapability {
         if !node.is_chain() {
-            return node.can_relay_udp();
+            return node.udp_relay_capability();
         }
-        // A chain inside an entry group can relay UDP only if its landing hop can
-        // relay UDP and any trailing native-UDP hops back to its first hop can too.
+        if node.chain_hops.is_empty() || self.node_in_cycle(&node.id) {
+            return UdpRelayCapability::Disabled;
+        }
         for (idx, hop) in node.chain_hops.iter().enumerate().rev() {
-            let ChainHop::Node(id) = hop else {
-                return false;
-            };
-            let Some(hop_node) = self.node(id) else {
-                return false;
-            };
-            if !hop_node.can_relay_udp() {
-                return false;
-            }
-            if idx == 0 || !hop_node.requires_upstream_udp_for_udp_relay() {
-                return true;
+            match hop {
+                ChainHop::Node(id) => {
+                    let Some(hop_node) = self.node(id) else {
+                        return UdpRelayCapability::Disabled;
+                    };
+                    let capability = if hop_node.is_chain() {
+                        self.node_udp_relay_capability(hop_node)
+                    } else {
+                        hop_node.udp_relay_capability()
+                    };
+                    if capability != UdpRelayCapability::Enabled {
+                        return capability;
+                    }
+                    if idx == 0 || !hop_node.requires_upstream_udp_for_udp_relay() {
+                        return UdpRelayCapability::Enabled;
+                    }
+                }
+                ChainHop::Group(gid) => {
+                    let Some(group) = self.group(gid).filter(|g| g.enabled) else {
+                        return UdpRelayCapability::Disabled;
+                    };
+                    if let Some(active) = group
+                        .active_node()
+                        .and_then(|id| self.node(id))
+                        .filter(|n| n.enabled)
+                    {
+                        return self.node_udp_relay_capability(active);
+                    }
+                    let any_udp = group.members.iter().any(|mid| {
+                        self.node(mid).filter(|n| n.enabled).is_some_and(|n| {
+                            self.node_udp_relay_capability(n) == UdpRelayCapability::Enabled
+                        })
+                    });
+                    return if any_udp {
+                        UdpRelayCapability::Enabled
+                    } else {
+                        UdpRelayCapability::Disabled
+                    };
+                }
             }
         }
-        false
+        UdpRelayCapability::Disabled
     }
 
     pub(crate) fn chain_entry_allows(&self, hops: &[ChainHop], id: &str) -> bool {
@@ -1143,5 +1178,81 @@ mod tests {
         assert!(!model.chain_draft_slot_needs_udp(&draft_uot, 0));
         assert!(model.chain_draft_slot_needs_udp(&draft_uot, 1));
         assert!(model.chain_draft_transport_issue(&draft_uot).is_none());
+    }
+
+    #[test]
+    fn node_udp_relay_capability_resolves_proxy_chains_and_group_entries() {
+        let mut model = AppModel::default();
+        let vless = sample_node("VLESS", Protocol::Vless, "203.0.113.10");
+        let http = sample_node("HTTP", Protocol::Http, "203.0.113.11");
+        let mut socks_tcp = sample_node("SOCKS-TCP", Protocol::Socks, "203.0.113.12");
+        socks_tcp.udp = false;
+        let socks_udp = sample_node("SOCKS-UDP", Protocol::Socks, "203.0.113.13");
+        let mut socks_uot = sample_node("SOCKS-UoT", Protocol::Socks, "203.0.113.14");
+        socks_uot.udp_over_tcp = true;
+        let (vless_id, http_id, socks_tcp_id, socks_udp_id, socks_uot_id) = (
+            vless.id.clone(),
+            http.id.clone(),
+            socks_tcp.id.clone(),
+            socks_udp.id.clone(),
+            socks_uot.id.clone(),
+        );
+        model.add_nodes([vless, http, socks_tcp, socks_udp, socks_uot]);
+
+        let tcp_chain = Node::new_chain(
+            "VLESS->SOCKS-TCP",
+            vec![
+                ChainHop::Node(vless_id.clone()),
+                ChainHop::Node(socks_tcp_id),
+            ],
+        );
+        let native_over_http = Node::new_chain(
+            "HTTP->SOCKS-UDP",
+            vec![
+                ChainHop::Node(http_id.clone()),
+                ChainHop::Node(socks_udp_id.clone()),
+            ],
+        );
+        let uot_over_http = Node::new_chain(
+            "HTTP->SOCKS-UoT",
+            vec![
+                ChainHop::Node(http_id.clone()),
+                ChainHop::Node(socks_uot_id),
+            ],
+        );
+        let full_udp = Node::new_chain(
+            "VLESS->SOCKS-UDP",
+            vec![
+                ChainHop::Node(vless_id),
+                ChainHop::Node(socks_udp_id.clone()),
+            ],
+        );
+        let group_id = model.default_group_id().unwrap();
+        model.select_node(&group_id, &http_id);
+        let group_http_to_socks = Node::new_chain(
+            "Group(HTTP)->SOCKS-UDP",
+            vec![ChainHop::Group(group_id), ChainHop::Node(socks_udp_id)],
+        );
+
+        assert_eq!(
+            model.node_udp_relay_capability(&tcp_chain),
+            UdpRelayCapability::Disabled
+        );
+        assert_eq!(
+            model.node_udp_relay_capability(&native_over_http),
+            UdpRelayCapability::ProtocolUnsupported
+        );
+        assert_eq!(
+            model.node_udp_relay_capability(&uot_over_http),
+            UdpRelayCapability::Enabled
+        );
+        assert_eq!(
+            model.node_udp_relay_capability(&full_udp),
+            UdpRelayCapability::Enabled
+        );
+        assert_eq!(
+            model.node_udp_relay_capability(&group_http_to_socks),
+            UdpRelayCapability::ProtocolUnsupported
+        );
     }
 }

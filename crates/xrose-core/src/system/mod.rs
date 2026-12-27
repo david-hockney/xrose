@@ -4,6 +4,7 @@
 pub mod autostart;
 pub mod nat;
 pub mod net_diag;
+pub mod network;
 pub mod pac;
 pub(crate) mod port_owner;
 pub mod privilege;

@@ -330,7 +330,8 @@ impl AppService {
             &settings,
             self.paths().data_dir.clone(),
             self.paths().runtime_dir.clone(),
-        );
+        )
+        .with_host_defaults();
         ctx.mesh_exit = self.inner.core.mesh_exit_runtime();
         ctx.mesh = self.inner.core.mesh_plan();
         crate::adapters::adapter_for(settings.core).compile(model, &settings, &ctx)?;
