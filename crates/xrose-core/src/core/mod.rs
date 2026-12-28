@@ -362,20 +362,12 @@ impl CoreManager {
                 ));
             }
         }
-        if core == CoreKind::Xray && uses_native_tun(model, core) {
-            let (_, output) = crate::core::process::run_capture(
-                &binary,
-                &["version".into()],
-                std::time::Duration::from_secs(5),
-            )
-            .await?;
-            let version = regex::Regex::new(r"\b(\d+\.\d+\.\d+)")
-                .unwrap()
-                .captures(&output)
-                .and_then(|c| semver::Version::parse(&c[1]).ok());
-            if !version
-                .as_ref()
-                .is_some_and(|v| *v >= semver::Version::new(26, 6, 27))
+        if core == CoreKind::Xray {
+            let version = binary::xray_version(&binary).await;
+            if uses_native_tun(model, core)
+                && !version
+                    .as_ref()
+                    .is_some_and(|v| *v >= semver::Version::new(26, 6, 27))
             {
                 return Err(Error::binary(
                     "Xray 自动 TUN 需要 26.6.27 或更新版本，请在设置中更新内核",
@@ -959,6 +951,9 @@ impl CoreManager {
             self.paths.runtime_dir.clone(),
         )
         .with_host_defaults();
+        if core == CoreKind::Xray {
+            ctx.core_version = binary::xray_version(&binary).await;
+        }
         ctx.mesh = self.mesh.lock().clone();
         ctx.mesh_exit = self.mesh_exit.lock().clone();
         let bridge = self.exit_bridge.lock().clone();

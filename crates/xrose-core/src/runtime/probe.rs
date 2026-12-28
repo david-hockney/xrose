@@ -354,7 +354,14 @@ impl Probe {
         let (target, interface) = resolve_probe_route(core, route, bypass_tun, policy).await?;
         let is_direct = target.is_direct();
         let mut config = match &target {
-            ProbeRoute::Hops(hops) => crate::adapters::compile_probe_hops(core, hops, port)?,
+            ProbeRoute::Hops(hops) => {
+                let version = if core == CoreKind::Xray {
+                    crate::core::binary::xray_version(binary).await
+                } else {
+                    None
+                };
+                crate::adapters::compile_versioned_probe_hops(core, hops, port, version.as_ref())?
+            }
             ProbeRoute::Direct => crate::adapters::compile_direct_probe(core, port),
         };
         if let Some(interface) = interface {

@@ -977,9 +977,14 @@ fn tun_inbound(
 }
 
 /// Minimal configuration used only by private per-node or chain probes.
-pub(super) fn compile_probe_hops(hops: &[Node], port: u16) -> Result<Value> {
+pub(super) fn compile_probe_hops(
+    hops: &[Node],
+    port: u16,
+    version: Option<&semver::Version>,
+) -> Result<Value> {
     compile_probe_with_inbounds(
         hops,
+        version,
         vec![json!({
             "protocol": "socks",
             "tag": "probe",
@@ -993,6 +998,7 @@ pub(super) fn compile_probe_hops(hops: &[Node], port: u16) -> Result<Value> {
 pub(super) fn compile_direct_probe(port: u16) -> Value {
     compile_probe_with_inbounds(
         &[],
+        None,
         vec![json!({
             "protocol": "socks",
             "tag": "probe",
@@ -1004,12 +1010,16 @@ pub(super) fn compile_direct_probe(port: u16) -> Value {
     .expect("direct probe compiles")
 }
 
-fn compile_probe_with_inbounds(hops: &[Node], inbounds: Vec<Value>) -> Result<Value> {
+fn compile_probe_with_inbounds(
+    hops: &[Node],
+    version: Option<&semver::Version>,
+    inbounds: Vec<Value>,
+) -> Result<Value> {
     let outbounds = if hops.is_empty() {
         vec![json!({"protocol": "freedom", "tag": "direct", "settings": {}})]
     } else if hops.len() == 1 {
         let (outbound, frag_opt) =
-            compile_xray_node_outbounds(&hops[0], None, None, None, &mut Vec::new())?;
+            compile_xray_node_outbounds(&hops[0], None, None, version, &mut Vec::new())?;
         let mut built = vec![outbound];
         if let Some(frag) = frag_opt {
             built.push(frag);
@@ -1031,7 +1041,7 @@ fn compile_probe_with_inbounds(hops: &[Node], inbounds: Vec<Value>) -> Result<Va
                 node,
                 Some(&tag),
                 prev_tag.as_deref(),
-                None,
+                version,
                 &mut Vec::new(),
             )?;
             if let Some(frag) = frag_opt {
@@ -1396,113 +1406,101 @@ fn node_outbound(
             }
         }
     }
+    // Offline exports target the current schema. Installed binaries are probed
+    // before validation, startup and latency checks, including legacy releases.
+    let flat = !is_xray_before(core_version, 26, 12, 22);
     let mut outbound = match node.protocol {
-        Protocol::Vmess => {
+        Protocol::Vmess | Protocol::Vless => {
             let uuid = cred
                 .uuid
                 .as_ref()
                 .ok_or_else(|| Error::config("缺少 uuid"))?;
-            json!({
-                "tag": node.outbound_tag(),
-                "protocol": "vmess",
-                "settings": {
-                    "vnext": [{
-                        "address": address,
-                        "port": port,
-                        "users": [{
-                            "id": uuid,
-                            "alterId": cred.alter_id,
-                            "security": cred.method.as_deref().unwrap_or("auto"),
-                            "level": 0
-                        }]
-                    }]
+            let (protocol, mut user) = if node.protocol == Protocol::Vmess {
+                let mut user = json!({
+                    "id": uuid, "security": cred.method.as_deref().unwrap_or("auto"), "level": 0
+                });
+                if !flat {
+                    user["alterId"] = json!(cred.alter_id);
+                } else if cred.alter_id != 0 {
+                    warnings.push(format!("节点“{}”：Xray 26.12.22+ 不支持 VMess AlterID，已忽略，请确认服务端已启用 AEAD。", node.name));
                 }
-            })
-        }
-        Protocol::Vless => {
-            let uuid = cred
-                .uuid
-                .as_ref()
-                .ok_or_else(|| Error::config("缺少 uuid"))?;
-            let encryption = cred
-                .vless_encryption
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("none");
-            let mut user = json!({
-                "id": uuid,
-                "encryption": encryption,
-                "level": 0
-            });
-            if let Some(flow) = &cred.flow {
-                if !flow.is_empty() {
+                ("vmess", user)
+            } else {
+                let encryption = cred
+                    .vless_encryption
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("none");
+                let mut user = json!({"id":uuid, "encryption":encryption, "level":0});
+                if let Some(flow) = cred.flow.as_ref().filter(|flow| !flow.is_empty()) {
                     user["flow"] = json!(flow);
                 }
-            }
-            json!({
-                "tag": node.outbound_tag(),
-                "protocol": "vless",
-                "settings": {"vnext": [{"address": address, "port": port, "users": [user]}]}
-            })
+                ("vless", user)
+            };
+            let settings = if flat {
+                user["address"] = json!(address);
+                user["port"] = json!(port);
+                user
+            } else {
+                json!({"vnext":[{"address":address, "port":port, "users":[user]}]})
+            };
+            json!({"tag":node.outbound_tag(), "protocol":protocol, "settings":settings})
         }
-        Protocol::Trojan => {
-            let password = cred
-                .password
-                .as_ref()
-                .ok_or_else(|| Error::config("缺少密码"))?;
-            json!({
-                "tag": node.outbound_tag(),
-                "protocol": "trojan",
-                "settings": {"servers": [{"address": address, "port": port, "password": password, "level": 0}]}
-            })
+        Protocol::Trojan | Protocol::Shadowsocks | Protocol::Socks | Protocol::Http => {
+            let mut server = json!({"address":address, "port":port});
+            let protocol = match node.protocol {
+                Protocol::Trojan | Protocol::Shadowsocks => {
+                    let password = cred
+                        .password
+                        .as_ref()
+                        .ok_or_else(|| Error::config("缺少密码"))?;
+                    server["password"] = json!(password);
+                    server["level"] = json!(0);
+                    if node.protocol == Protocol::Trojan {
+                        "trojan"
+                    } else {
+                        let method = cred
+                            .method
+                            .as_ref()
+                            .ok_or_else(|| Error::config("缺少加密方式"))?;
+                        if cred.plugin.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+                            warnings.push(format!(
+                                "节点“{}”配置了 Shadowsocks SIP003 插件，Xray 不支持该插件，已忽略（建议切换至 sing-box）",
+                                node.name
+                            ));
+                        }
+                        server["method"] = json!(method);
+                        if !flat {
+                            server["uot"] = json!(true);
+                        }
+                        "shadowsocks"
+                    }
+                }
+                Protocol::Socks | Protocol::Http => {
+                    if flat {
+                        if let Some(pass) = &cred.password {
+                            server["user"] = json!(cred.username.as_deref().unwrap_or_default());
+                            server["pass"] = json!(pass);
+                        }
+                    } else {
+                        server["users"] = auth_users(cred);
+                    }
+                    if node.protocol == Protocol::Socks {
+                        "socks"
+                    } else {
+                        "http"
+                    }
+                }
+                _ => unreachable!(),
+            };
+            let settings = if flat {
+                server
+            } else {
+                json!({"servers":[server]})
+            };
+            json!({"tag":node.outbound_tag(), "protocol":protocol, "settings":settings})
         }
-        Protocol::Shadowsocks => {
-            let method = cred
-                .method
-                .as_ref()
-                .ok_or_else(|| Error::config("缺少加密方式"))?;
-            let password = cred
-                .password
-                .as_ref()
-                .ok_or_else(|| Error::config("缺少密码"))?;
-            if cred.plugin.as_deref().is_some_and(|p| !p.trim().is_empty()) {
-                warnings.push(format!(
-                    "节点“{}”配置了 Shadowsocks SIP003 插件，Xray 不支持该插件，已忽略（建议切换至 sing-box）",
-                    node.name
-                ));
-            }
-            json!({
-                "tag": node.outbound_tag(),
-                "protocol": "shadowsocks",
-                "settings": {"servers": [{
-                    "address": address,
-                    "port": port,
-                    "method": method,
-                    "password": password,
-                    "uot": true,
-                    "level": 0
-                }]}
-            })
-        }
-        Protocol::Socks => json!({
-            "tag": node.outbound_tag(),
-            "protocol": "socks",
-            "settings": {"servers": [{
-                "address": address,
-                "port": port,
-                "users": auth_users(cred)
-            }]}
-        }),
-        Protocol::Http => json!({
-            "tag": node.outbound_tag(),
-            "protocol": "http",
-            "settings": {"servers": [{
-                "address": address,
-                "port": port,
-                "users": auth_users(cred)
-            }]}
-        }),
         Protocol::Wireguard => {
             let wg = cred
                 .wireguard
@@ -1549,22 +1547,10 @@ fn node_outbound(
                 json!({ "version": 2, "auth": password }),
             );
             stream.insert("security".into(), json!("tls"));
-            let mut tls = json!({
-                "allowInsecure": node.tls.insecure,
-                "alpn": if node.tls.alpn.is_empty() {
-                    vec!["h3".to_string()]
-                } else {
-                    node.tls.alpn.clone()
-                }
-            });
-            if let Some(sni) = node.tls.server_name.as_deref().filter(|s| !s.is_empty()) {
-                tls["serverName"] = json!(sni);
-            }
-            if let Some(fp) = node.tls.fingerprint.as_deref().filter(|s| !s.is_empty()) {
-                tls["fingerprint"] = json!(fp);
-            }
-            apply_xray_tls_enhancements(&mut tls, &node.tls);
-            stream.insert("tlsSettings".into(), tls);
+            stream.insert(
+                "tlsSettings".into(),
+                xray_tls_settings(node, core_version, warnings),
+            );
 
             let mut finalmask = Map::new();
             let mut udp_masks = Vec::new();
@@ -1648,7 +1634,7 @@ fn node_outbound(
         Protocol::Chain => return Err(Error::config("代理链不能直接作为单跳出站编译")),
     };
 
-    apply_xray_mux(&mut outbound, node, warnings);
+    apply_xray_mux(&mut outbound, node, flat, warnings);
     let has_finalmask =
         node.fragment.enabled || node.fragment.record_fragment || node.fragment.udp_noise;
     if !node.protocol.is_plain_proxy()
@@ -1662,22 +1648,49 @@ fn node_outbound(
     Ok(outbound)
 }
 
-fn apply_xray_mux(outbound: &mut Value, node: &Node, warnings: &mut Vec<String>) {
+pub(crate) fn import_multiplex(outbound: &Value) -> crate::model::MultiplexOptions {
+    use crate::model::MultiplexOptions;
+
+    let limit = |value: &Value| u32::try_from(value.as_u64()?).ok().filter(|n| *n > 0);
+    // Flat settings default both pools to disabled. Legacy mux defaults TCP
+    // to eight streams and uses a negative concurrency to disable it.
+    let mux = &outbound["settings"]["multiplex"];
+    let (tcp, xudp) = if mux.is_object() {
+        (
+            Some(limit(&mux["maxInnerConns"]).unwrap_or(0)),
+            limit(&mux["xudpMaxInnerConns"]),
+        )
+    } else {
+        let old = &outbound["mux"];
+        if old["enabled"] != true {
+            return MultiplexOptions::default();
+        }
+        let tcp = if old["concurrency"].as_i64().is_some_and(|n| n < 0) {
+            Some(0)
+        } else {
+            limit(&old["concurrency"])
+        };
+        (tcp, limit(&old["xudpConcurrency"]))
+    };
+    if tcp == Some(0) && xudp.is_none() {
+        return MultiplexOptions::default();
+    }
+    MultiplexOptions {
+        enabled: true,
+        max_connections: tcp,
+        xudp_concurrency: xudp,
+        ..Default::default()
+    }
+}
+
+fn apply_xray_mux(outbound: &mut Value, node: &Node, flat: bool, warnings: &mut Vec<String>) {
     let mux = &node.multiplex;
     if !mux.enabled {
         return;
     }
-    if !matches!(
-        node.protocol,
-        Protocol::Vmess
-            | Protocol::Vless
-            | Protocol::Trojan
-            | Protocol::Shadowsocks
-            | Protocol::Socks
-            | Protocol::Http
-    ) {
+    if flat && !matches!(node.protocol, Protocol::Vless | Protocol::Vmess) {
         warnings.push(format!(
-            "节点“{}”开启了多路复用 (Mux)，协议 {} 不支持，已忽略",
+            "节点“{}”使用 {}，Xray 26.12.22+ 仅支持 VLESS 和 VMess 多路复用，已忽略",
             node.name,
             node.protocol.display_name()
         ));
@@ -1695,43 +1708,78 @@ fn apply_xray_mux(outbound: &mut Value, node: &Node, warnings: &mut Vec<String>)
             .flow
             .as_deref()
             .is_some_and(|f| !f.trim().is_empty());
-    if has_vless_flow {
-        if let Some(xudp) = mux.xudp_concurrency.filter(|v| *v > 0) {
-            warnings.push(format!(
-                "节点“{}”启用了 VLESS Flow，Xray 已将 TCP Mux 设为 -1 并启用 xudpConcurrency ({xudp})",
-                node.name
-            ));
-            outbound["mux"] = json!({
-                "enabled": true,
-                "concurrency": -1,
-                "xudpConcurrency": xudp,
-                "xudpProxyUDP443": "reject"
-            });
-        } else {
+    let xudp = mux.xudp_concurrency.filter(|v| *v > 0);
+    let concurrency = if mux.max_connections == Some(0) {
+        if xudp.is_none() {
+            return;
+        }
+        if flat { 0 } else { -1 }
+    } else if has_vless_flow {
+        if xudp.is_none() {
             warnings.push(format!(
                 "节点“{}”启用了 VLESS Flow，Xray 不支持同时开启 TCP Mux，已忽略",
                 node.name
             ));
+            return;
         }
-        return;
-    }
-    let concurrency = mux
-        .max_connections
-        .or(mux.max_streams)
-        .unwrap_or(8)
-        .clamp(1, 1024);
-    let mut obj = json!({
-        "enabled": true,
-        "concurrency": concurrency
-    });
-    if let Some(xudp) = mux.xudp_concurrency.filter(|v| *v > 0) {
-        obj["xudpConcurrency"] = json!(xudp);
+        warnings.push(format!(
+            "节点“{}”启用了 VLESS Flow，仅使用 XUDP 多路复用",
+            node.name
+        ));
+        if flat { 0 } else { -1 }
+    } else {
+        mux.max_connections
+            .or(mux.max_streams)
+            .unwrap_or(8)
+            .clamp(1, 1024) as i32
+    };
+    let mut obj = if flat {
+        json!({"maxInnerConns":concurrency})
+    } else {
+        json!({"enabled":true, "concurrency":concurrency})
+    };
+    if let Some(xudp) = xudp {
+        obj[if flat {
+            "xudpMaxInnerConns"
+        } else {
+            "xudpConcurrency"
+        }] = json!(xudp.min(1024));
         obj["xudpProxyUDP443"] = json!("reject");
     }
-    outbound["mux"] = obj;
+    if flat {
+        outbound["settings"]["multiplex"] = obj;
+    } else {
+        outbound["mux"] = obj;
+    }
 }
 
-fn apply_xray_tls_enhancements(tls_obj: &mut Value, tls: &crate::model::TlsOptions) {
+fn xray_tls_settings(
+    node: &Node,
+    core_version: Option<&semver::Version>,
+    warnings: &mut Vec<String>,
+) -> Value {
+    let tls = &node.tls;
+    let mut tls_obj = json!({});
+    // Xray 26.2.6 and later reject allowInsecure after 2026-06-01 UTC.
+    if is_xray_before(core_version, 26, 2, 6) {
+        tls_obj["allowInsecure"] = json!(tls.insecure);
+    } else if tls.insecure {
+        warnings.push(format!(
+            "节点“{}”：当前 Xray 不支持跳过证书校验，已启用校验。使用自签名证书时请配置证书指纹或受信任的 CA。",
+            node.name
+        ));
+    }
+    if let Some(sni) = tls.server_name.as_deref().filter(|s| !s.is_empty()) {
+        tls_obj["serverName"] = json!(sni);
+    }
+    if !tls.alpn.is_empty() {
+        tls_obj["alpn"] = json!(tls.alpn);
+    } else if node.protocol == Protocol::Hysteria2 {
+        tls_obj["alpn"] = json!(["h3"]);
+    }
+    if let Some(fp) = tls.fingerprint.as_deref().filter(|s| !s.is_empty()) {
+        tls_obj["fingerprint"] = json!(fp);
+    }
     if let Some(ech) = tls.ech_config.as_deref().filter(|s| !s.trim().is_empty()) {
         tls_obj["echConfigList"] = json!(ech.trim());
     }
@@ -1765,6 +1813,7 @@ fn apply_xray_tls_enhancements(tls_obj: &mut Value, tls: &crate::model::TlsOptio
     if !pins.is_empty() {
         tls_obj["pinnedPeerCertSha256"] = json!(pins.join(","));
     }
+    tls_obj
 }
 
 fn xray_udp_noise_mask(frag: &crate::model::FragmentOptions) -> Value {
@@ -1985,18 +2034,10 @@ fn stream_settings(
         stream.insert("realitySettings".into(), reality_settings);
     } else if node.tls.enabled {
         stream.insert("security".into(), json!("tls"));
-        let mut tls = json!({"allowInsecure": node.tls.insecure});
-        if let Some(sni) = &node.tls.server_name {
-            tls["serverName"] = json!(sni);
-        }
-        if !node.tls.alpn.is_empty() {
-            tls["alpn"] = json!(node.tls.alpn);
-        }
-        if let Some(fp) = &node.tls.fingerprint {
-            tls["fingerprint"] = json!(fp);
-        }
-        apply_xray_tls_enhancements(&mut tls, &node.tls);
-        stream.insert("tlsSettings".into(), tls);
+        stream.insert(
+            "tlsSettings".into(),
+            xray_tls_settings(node, core_version, warnings),
+        );
     }
 
     if !is_xray_before(core_version, 26, 0, 0) {
@@ -3178,5 +3219,157 @@ mod tests {
             .unwrap();
         assert!(tun_in["settings"].get("autoOutboundsInterface").is_none());
         assert!(sys.warnings.iter().any(|w| w.contains("流量回环")));
+    }
+
+    #[test]
+    fn removed_tls_bypass_does_not_invalidate_the_entire_xray_config() {
+        let old = semver::Version::new(26, 1, 13);
+        let cutoff = semver::Version::new(26, 2, 6);
+        let current = semver::Version::new(26, 12, 22);
+        for protocol in [Protocol::Trojan, Protocol::Hysteria2] {
+            let mut node = Node::new("TLS", protocol, "tls.example", 443);
+            node.credentials.password = Some("test-only".into());
+            node.tls.enabled = true;
+            node.tls.insecure = true;
+            node.tls.server_name = Some("tls.example".into());
+            node.tls.cert_sha256 = vec!["ab".repeat(32)];
+            let mut warnings = Vec::new();
+            let legacy = node_outbound(&node, Some(&old), &mut warnings).unwrap();
+            assert_eq!(
+                legacy["streamSettings"]["tlsSettings"]["allowInsecure"],
+                true
+            );
+            assert!(warnings.iter().all(|w| !w.contains("跳过证书校验")));
+            for version in [Some(&cutoff), Some(&current), None] {
+                warnings.clear();
+                let out = node_outbound(&node, version, &mut warnings).unwrap();
+                let tls = &out["streamSettings"]["tlsSettings"];
+                assert!(tls.get("allowInsecure").is_none());
+                assert_eq!(tls["pinnedPeerCertSha256"], "ab".repeat(32));
+                assert_eq!(tls["serverName"], "tls.example");
+                if protocol == Protocol::Hysteria2 {
+                    assert_eq!(tls["alpn"], json!(["h3"]));
+                }
+                assert!(warnings.iter().any(|w| w.contains("跳过证书校验")));
+            }
+            node.tls.insecure = false;
+            warnings.clear();
+            node_outbound(&node, Some(&current), &mut warnings).unwrap();
+            assert!(warnings.iter().all(|w| !w.contains("跳过证书校验")));
+        }
+    }
+
+    #[test]
+    fn multiplex_preserves_disabled_pools_after_import_and_edit() {
+        let old = semver::Version::new(26, 11, 9);
+        for (mux, tcp, udp) in [
+            (json!({}), None, None),
+            (
+                json!({"maxInnerConns":0, "xudpMaxInnerConns":0}),
+                None,
+                None,
+            ),
+            (json!({"maxInnerConns":4}), Some(4), None),
+            (json!({"xudpMaxInnerConns":9}), Some(0), Some(9)),
+            (
+                json!({"maxInnerConns":0, "xudpMaxInnerConns":9}),
+                Some(0),
+                Some(9),
+            ),
+        ] {
+            let input = json!({"outbounds":[{"tag":"test", "protocol":"vmess", "settings":{
+                "address":"test.example", "port":443, "id":"22222222-2222-3333-4444-555555555555",
+                "security":"auto", "multiplex":mux
+            }}]});
+            let imported = crate::config_import::prepare(&input.to_string(), None).unwrap();
+            let node = &imported.parsed.profiles[0].nodes[0];
+            let edited = crate::model::NodeDraft::from(node)
+                .into_node(CoreKind::Xray)
+                .unwrap();
+            let current = node_outbound(&edited, None, &mut Vec::new()).unwrap();
+            let legacy = node_outbound(&edited, Some(&old), &mut Vec::new()).unwrap();
+            let pool = &current["settings"]["multiplex"];
+            assert_eq!(pool.is_object(), tcp.is_some());
+            assert_eq!(pool["maxInnerConns"], json!(tcp));
+            assert_eq!(pool["xudpMaxInnerConns"], json!(udp));
+            assert_eq!(
+                legacy["mux"]["concurrency"],
+                json!(tcp.map(|v| if v == 0 { -1 } else { v }))
+            );
+            assert_eq!(super::import_multiplex(&legacy), edited.multiplex);
+        }
+    }
+
+    #[test]
+    fn obsolete_vmess_alter_id_warns_only_for_flat_settings() {
+        let mut node = Node::new("测试", Protocol::Vmess, "test.example", 443);
+        node.credentials.uuid = Some("22222222-2222-3333-4444-555555555555".into());
+        node.credentials.alter_id = 12;
+        let mut warnings = Vec::new();
+        let old = semver::Version::new(26, 11, 9);
+        let legacy = node_outbound(&node, Some(&old), &mut warnings).unwrap();
+        assert_eq!(legacy["settings"]["vnext"][0]["users"][0]["alterId"], 12);
+        assert!(warnings.is_empty());
+        let current = node_outbound(&node, None, &mut warnings).unwrap();
+        assert!(current["settings"].get("alterId").is_none());
+        assert!(warnings.iter().any(|w| w.contains("AlterID")));
+    }
+
+    #[test]
+    fn flat_outbounds_round_trip_credentials_and_multiplex_across_versions() {
+        let input = json!({"outbounds":[
+            {"protocol":"vless", "settings":{"address":"a.example", "port":443,"id":"11111111-2222-3333-4444-555555555555", "encryption":"none", "flow":"xtls-rprx-vision", "multiplex":{"maxInnerConns":0,"xudpMaxInnerConns":12}},"streamSettings":{"security":"tls"}},
+            {"protocol":"vmess", "settings":{"address":"b.example", "port":443,"id":"22222222-2222-3333-4444-555555555555","security":"auto", "multiplex":{"maxInnerConns":6,"xudpMaxInnerConns":9}}},
+            {"protocol":"trojan", "settings":{"address":"c.example","port":443,"password":"test-pass"}},
+            {"protocol":"shadowsocks", "settings":{"address":"d.example","port":443,"method":"aes-256-gcm","password":"test-pass"}},
+            {"protocol":"socks", "settings":{"address":"e.example","port":443,"user":"test-user","pass":"test-pass"}},
+            {"protocol":"http", "settings":{"address":"f.example","port":443,"user":"test-user","pass":"test-pass"}}
+        ]});
+        let imported = crate::config_import::prepare(&input.to_string(), None).unwrap();
+        let nodes = &imported.parsed.profiles[0].nodes;
+        assert_eq!(nodes.len(), 6);
+        let old = semver::Version::new(26, 11, 9);
+        let latest = semver::Version::new(26, 12, 22);
+        for (i, node) in nodes.iter().enumerate() {
+            let mut warnings = Vec::new();
+            let legacy = node_outbound(node, Some(&old), &mut warnings).unwrap();
+            let nested = if i < 2 { "vnext" } else { "servers" };
+            assert_eq!(legacy["settings"][nested][0]["address"], node.server);
+            for version in [None, Some(&latest)] {
+                let out = node_outbound(node, version, &mut warnings).unwrap();
+                assert!(out.get("mux").is_none() && out["settings"].get(nested).is_none());
+                let expected = &input["outbounds"][i];
+                assert_eq!(out["protocol"], expected["protocol"]);
+                for (key, value) in expected["settings"].as_object().unwrap() {
+                    if key == "multiplex" {
+                        assert_eq!(
+                            out["settings"][key]["maxInnerConns"],
+                            value["maxInnerConns"]
+                        );
+                        assert_eq!(
+                            out["settings"][key]["xudpMaxInnerConns"],
+                            value["xudpMaxInnerConns"]
+                        );
+                        assert_eq!(legacy["mux"]["xudpConcurrency"], value["xudpMaxInnerConns"]);
+                    } else {
+                        assert_eq!(&out["settings"][key], value);
+                    }
+                }
+            }
+        }
+        let mut http = nodes[5].clone();
+        http.multiplex.enabled = true;
+        let mut warnings = Vec::new();
+        let out = node_outbound(&http, Some(&latest), &mut warnings).unwrap();
+        assert!(out["settings"].get("multiplex").is_none());
+        assert!(warnings.iter().any(|w| w.contains("多路复用")));
+        let probe = compile_probe_hops(&nodes[4..], 1080, Some(&latest)).unwrap();
+        assert_eq!(probe["outbounds"][0]["settings"]["address"], "f.example");
+        assert_eq!(probe["outbounds"][1]["settings"]["user"], "test-user");
+        let probe = compile_probe_hops(&nodes[4..], 1080, Some(&old)).unwrap();
+        assert_eq!(
+            probe["outbounds"][0]["settings"]["servers"][0]["users"][0]["user"],
+            "test-user"
+        );
     }
 }

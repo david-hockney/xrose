@@ -80,6 +80,8 @@
 
 - **AnyTLS / ShadowTLS / NaiveProxy / WireGuard**：AnyTLS、ShadowTLS v3、NaiveProxy、SSH 与 Tor 字段依据 sing-box 1.12–1.15 文档生成与降级；WireGuard 依据 [sing-box endpoint](https://sing-box.sagernet.org/configuration/endpoint/wireguard/) 与 [Xray 出站文档](https://xtls.github.io/en/config/outbounds/wireguard.html)，`Credentials.wireguard` 随配置加密保存，`NodeDraft` 统一校验密钥长度与地址格式。
 - **OpenVPN / OpenConnect**：依据 sing-box 1.14+ 类型定义（[OpenVPN](https://sing-box.sagernet.org/configuration/endpoint/openvpn-client/)、[OpenConnect](https://sing-box.sagernet.org/configuration/endpoint/openconnect/)）生成用户态 endpoint，通用 TLS / v2ray 传输层不叠加到 VPN。启用 VPN 节点时通过本地认证 gRPC API（`runtime/vpn_api.rs`、`service/vpn_auth.rs`）订阅 OpenVPN 实时状态，支持浏览器 SSO（`WEB_AUTH` / `OPEN_URL`）、交互式凭据与静态/动态验证码质询。导入器不执行 `.ovpn` 指令或读取本地外部文件。启动时传入实际内核版本，低于 1.14 时跳过 VPN 节点并在纯 VPN 无法编译时提示升级。
+- **Xray 出站兼容**：启动、校验和测速根据实际内核版本选择格式，26.12.22 起使用扁平 `settings` 和 VLESS / VMess `settings.multiplex`，旧版保留 `vnext` / `servers` 和 `mux`。离线编译未指定版本时使用新格式；导入兼容两种格式。
+- **Xray 证书校验**：26.2.6 起的内核已停用 `allowInsecure`。普通 TLS 和 Hysteria2 均省略此字段，保留证书指纹和 CA；节点请求跳过校验时，编译器提示已启用校验。
 - **Xray TUN 与原生扩展**：依据 [Xray TUN 文档](https://xtls.github.io/en/config/inbounds/tun.html) 与 [v26.6.27 定义](https://github.com/XTLS/Xray-core/blob/v26.6.27/infra/conf/tun.go)，通过 CIDR 差集排除用户与组网网段（含回环 MagicDNS 解析器地址），DNS 劫持规则先于 LAN 绕过并将系统解析器替换为显式上游以防回环；原生 Hysteria2、HTTPUpgrade、XHTTP、mKCP、Finalmask 与 26.9.9+ VLESS Encryption/明文防护按能力与版本生成并校验；Linux/macOS 不自动接管系统 DNS，Windows 配置 TUN 接口 DNS。
 
 ## 4. 出站组、节点切换与测速

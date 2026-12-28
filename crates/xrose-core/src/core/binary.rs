@@ -617,6 +617,38 @@ async fn version_output(binary: &Path) -> Option<String> {
     (code == 0).then_some(text)
 }
 
+/// Share a single version probe across a batch of latency checks. A new path,
+/// size or modification date invalidates the result when the core is replaced.
+pub(crate) async fn xray_version(binary: &Path) -> Option<semver::Version> {
+    struct Cached {
+        path: PathBuf,
+        length: u64,
+        modified: std::time::SystemTime,
+        version: semver::Version,
+    }
+    static CACHE: tokio::sync::Mutex<Option<Cached>> = tokio::sync::Mutex::const_new(None);
+    let stat = tokio::fs::metadata(binary).await.ok()?;
+    let modified = stat.modified().ok();
+    let mut cache = CACHE.lock().await;
+    if let Some(entry) = cache.as_ref()
+        && entry.path == binary
+        && entry.length == stat.len()
+        && Some(entry.modified) == modified
+    {
+        return Some(entry.version.clone());
+    }
+    let version = semver::Version::parse(&probe_version(binary).await?).ok()?;
+    if let Some(modified) = modified {
+        *cache = Some(Cached {
+            path: binary.to_owned(),
+            length: stat.len(),
+            modified,
+            version: version.clone(),
+        });
+    }
+    Some(version)
+}
+
 /// Extract a release version for update comparison, including legacy output formats.
 pub async fn probe_version(binary: &Path) -> Option<String> {
     let text = version_output(binary).await?;

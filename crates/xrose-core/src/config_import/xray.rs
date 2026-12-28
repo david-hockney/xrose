@@ -37,10 +37,10 @@ pub(crate) fn parse(root: &Value) -> Result<ParsedConfig> {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| format!("{proto}-{}", index + 1));
             match proto.to_ascii_lowercase().as_str() {
-                "freedom" => {
+                "freedom" | "direct" => {
                     direct_tags.insert(tag);
                 }
-                "blackhole" => {
+                "blackhole" | "block" => {
                     block_tags.insert(tag);
                 }
                 "dns" => {
@@ -240,13 +240,19 @@ fn parse_xray_outbound(
         return Err(format!("出站“{tag}”的协议 {proto_str} 暂不支持，已跳过"));
     };
     let settings = outbound.get("settings");
+    // A legacy endpoint keeps credentials in users[0]. In flat settings the
+    // endpoint itself holds both the address and the credentials.
+    let endpoint = |key: &str| {
+        settings
+            .and_then(|s| match s.get(key) {
+                Some(items) => items.as_array()?.first(),
+                None => Some(s),
+            })
+            .ok_or_else(|| format!("出站“{tag}”缺少服务器配置"))
+    };
     let mut node = match protocol {
         Protocol::Vmess | Protocol::Vless => {
-            let vnext = settings
-                .and_then(|s| s.get("vnext"))
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-                .ok_or_else(|| format!("出站“{tag}”缺少 settings.vnext"))?;
+            let vnext = endpoint("vnext")?;
             let host = vnext
                 .get("address")
                 .and_then(Value::as_str)
@@ -258,40 +264,35 @@ fn parse_xray_outbound(
             let user = vnext
                 .get("users")
                 .and_then(Value::as_array)
-                .and_then(|a| a.first());
+                .and_then(|a| a.first())
+                .unwrap_or(vnext);
             let mut node = Node::new(tag, protocol, host, port);
-            if let Some(user) = user {
-                node.credentials.uuid = user.get("id").and_then(Value::as_str).map(str::to_string);
-                node.credentials.flow = user
-                    .get("flow")
+            node.credentials.uuid = user.get("id").and_then(Value::as_str).map(str::to_string);
+            node.credentials.flow = user
+                .get("flow")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            node.credentials.alter_id =
+                user.get("alterId").and_then(Value::as_u64).unwrap_or(0) as u32;
+            if protocol == Protocol::Vmess {
+                node.credentials.method = user
+                    .get("security")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
                     .map(str::to_string);
-                node.credentials.alter_id =
-                    user.get("alterId").and_then(Value::as_u64).unwrap_or(0) as u32;
-                if protocol == Protocol::Vmess {
-                    node.credentials.method = user
-                        .get("security")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                }
-                if protocol == Protocol::Vless {
-                    node.credentials.vless_encryption = user
-                        .get("encryption")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
-                        .map(str::to_string);
-                }
+            }
+            if protocol == Protocol::Vless {
+                node.credentials.vless_encryption = user
+                    .get("encryption")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+                    .map(str::to_string);
             }
             node
         }
         Protocol::Trojan | Protocol::Shadowsocks | Protocol::Socks | Protocol::Http => {
-            let server = settings
-                .and_then(|s| s.get("servers"))
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-                .ok_or_else(|| format!("出站“{tag}”缺少 settings.servers"))?;
+            let server = endpoint("servers")?;
             let host = server
                 .get("address")
                 .and_then(Value::as_str)
@@ -320,22 +321,21 @@ fn parse_xray_outbound(
                         .map(str::to_string);
                 }
                 Protocol::Socks | Protocol::Http => {
-                    if let Some(user) = server
+                    let user = server
                         .get("users")
                         .and_then(Value::as_array)
                         .and_then(|a| a.first())
-                    {
-                        node.credentials.username = user
-                            .get("user")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                        node.credentials.password = user
-                            .get("pass")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                    }
+                        .unwrap_or(server);
+                    node.credentials.username = user
+                        .get("user")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    node.credentials.password = user
+                        .get("pass")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
                 }
                 _ => {}
             }
@@ -353,25 +353,7 @@ fn parse_xray_outbound(
     if let Some(stream) = outbound.get("streamSettings") {
         parse_xray_stream(stream, tag, &mut node, warnings);
     }
-    if let Some(mux) = outbound.get("mux")
-        && mux.get("enabled").and_then(Value::as_bool).unwrap_or(false)
-    {
-        let concurrency = mux.get("concurrency").and_then(Value::as_i64);
-        let xudp_concurrency = mux.get("xudpConcurrency").and_then(Value::as_i64);
-        let max_connections = concurrency
-            .filter(|v| *v > 0)
-            .and_then(|v| u32::try_from(v).ok())
-            .or_else(|| {
-                xudp_concurrency
-                    .filter(|v| *v > 0)
-                    .and_then(|v| u32::try_from(v).ok())
-            });
-        node.multiplex = crate::model::MultiplexOptions {
-            enabled: true,
-            max_connections,
-            ..Default::default()
-        };
-    }
+    node.multiplex = crate::adapters::xray::import_multiplex(outbound);
 
     Ok(node)
 }
