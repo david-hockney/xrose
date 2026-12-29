@@ -180,20 +180,20 @@ pub fn main() -> Result<()> {
                     .filter(|route| route.cidr.parse::<ipnet::IpNet>().is_ok_and(|n| !n.addr().is_multicast() && n.addr()!=std::net::IpAddr::V4(std::net::Ipv4Addr::BROADCAST) && !is_link_local(n.addr())))
                     .map(|route|route.cidr.clone()).collect::<Vec<_>>();
                 super::coexist::check_networks(&state.routes,&other_routes)?;
-                let withdrawn = if let Backend::EasyTier(et) = &mut backend {
+                if let Backend::EasyTier(et) = &mut backend {
                     let protected = boot.baseline.protected.iter().chain(&current.protected).chain(&other_routes);
-                    et.reconcile_subnets(&mut state.view, protected).await?
-                } else { Vec::new() };
+                    et.reconcile_subnets(&mut state.view, protected).await;
+                }
                 if !state.interface.is_empty(){
-                    let installed=current.installed_routes(&state.interface)?;
+                    let mut installed=current.installed_routes(&state.interface)?;
+                    if let Backend::EasyTier(et) = &mut backend {
+                        et.filter_withdrawals(&mut installed);
+                    }
                     for route in installed {
                         let Ok(net)=route.parse::<ipnet::IpNet>() else{continue;};
                         if net.prefix_len()==0{return Err(Error::other("组网尝试接管默认路由，已停止"));}
                         if net.addr().is_multicast() || net.addr()==std::net::IpAddr::V4(std::net::Ipv4Addr::BROADCAST) || is_link_local(net.addr()){continue;}
                         super::coexist::check_networks(&[route.clone()],&boot.baseline.protected)?;
-                        if let ipnet::IpNet::V4(v4) = net && withdrawn.contains(&v4.trunc()) {
-                            continue;
-                        }
                         if state.provider==MeshProvider::Tailscale {
                             let mesh_space=["100.64.0.0/10".parse::<ipnet::IpNet>().unwrap(),"fd7a:115c:a1e0::/48".parse().unwrap(),super::TAILSCALE_TUN_NETWORK.parse().unwrap(),super::TAILSCALE_TUN_IPV6_NETWORK.parse().unwrap()];
                             let allowed=mesh_space.iter().chain(boot.profile.remote_subnets.iter().filter_map(|v|v.parse().ok()).collect::<Vec<ipnet::IpNet>>().iter()).any(|n|n.contains(&net.network())&&n.prefix_len()<=net.prefix_len());

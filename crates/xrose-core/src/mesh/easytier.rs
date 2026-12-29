@@ -14,9 +14,14 @@ use easytier::{
     proto::acl::{Acl, AclV1, Action, Chain, ChainType, GroupIdentity, GroupInfo, Protocol, Rule},
     web_client::{WebClient, WebClientHooks, run_web_client},
 };
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+use ipnet::Ipv4Net;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 pub(crate) const VPN_PORTAL_CLIENT_NAME: &str = "default";
@@ -551,67 +556,162 @@ impl StartupObservation {
     }
 }
 
-/// Resolve only peer advertisements, never locally published networks or exit
-/// routes. A deterministic list prevents updates caused by peer ordering.
-fn discover_remote_subnets(
-    profile: &MeshProfile,
-    state: &MeshRuntimeView,
-    protected: impl Iterator<Item = impl AsRef<str>>,
-) -> Vec<ipnet::Ipv4Net> {
-    if state.phase != MeshPhase::Connected || state.interface.is_empty() {
-        return Vec::new();
-    }
-    let portal = &profile.easytier.vpn_portal;
-    let occupied = protected
-        .filter_map(|s| s.as_ref().parse::<ipnet::Ipv4Net>().ok())
-        .chain(
-            state
-                .routes
-                .iter()
-                .chain(&profile.advertised_subnets)
-                .chain(portal.enabled.then_some(&portal.client_cidr))
-                .filter_map(|s| s.parse().ok()),
-        )
-        .collect::<Vec<_>>();
-    let mut accepted = std::collections::BTreeSet::new();
-    for raw in state
-        .peers
-        .iter()
-        .filter(|p| p.online)
-        .flat_map(|p| &p.subnets)
-    {
-        let Ok(ipnet::IpNet::V4(net)) = super::coexist::safe_network(raw) else {
-            continue;
-        };
-        let ip = net.network();
-        if ip.octets()[0] == 0
-            || ip.octets()[0] >= 224
-            || ip.is_loopback()
-            || net.contains(&std::net::Ipv4Addr::new(169, 254, 0, 0))
-            || ip.is_link_local()
-            || occupied
-                .iter()
-                .any(|n| n.contains(&ip) || net.contains(&n.network()))
-        {
-            continue;
-        }
-        accepted.insert(net);
-        if accepted.len() > 128 {
-            accepted.pop_last();
-        }
-    }
-    accepted.into_iter().collect()
+const MAX_AUTO_SUBNETS: usize = 128;
+const WITHDRAW_AFTER_MISSES: u8 = 3;
+const WITHDRAWAL_GRACE: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct AutoSubnets {
+    installed: Vec<Ipv4Net>,
+    missing: BTreeMap<Ipv4Net, u8>,
+    pending_withdrawals: BTreeMap<Ipv4Net, Instant>,
 }
 
-/// Both lists are sorted by discovery. Record withdrawals only after EasyTier
-/// has accepted the replacement; a failed update must keep the previous list.
-fn replace_discovered_subnets(
-    installed: &mut Vec<ipnet::Ipv4Net>,
-    desired: Vec<ipnet::Ipv4Net>,
-) -> Vec<ipnet::Ipv4Net> {
-    let mut withdrawn = std::mem::replace(installed, desired);
-    withdrawn.retain(|net| installed.binary_search(net).is_err());
-    withdrawn
+fn managed_local_subnets(cfg: &TomlConfigLoader) -> Vec<String> {
+    let mut local = Vec::new();
+    for proxy in cfg.get_proxy_cidrs() {
+        local.push(proxy.cidr.to_string());
+        if let Some(mapped) = proxy.mapped_cidr {
+            local.push(mapped.to_string());
+        }
+    }
+    if let Some(portal) = cfg.get_vpn_portal_config()
+        && portal.enabled != Some(false)
+    {
+        local.extend(portal.clients.iter().map(|c| c.virtual_ip.to_string()));
+    }
+    local
+}
+
+impl AutoSubnets {
+    /// Resolve only peer advertisements, never locally published networks or exit
+    /// routes. A deterministic list prevents updates caused by peer ordering.
+    fn desired(
+        &mut self,
+        profile: &MeshProfile,
+        state: &MeshRuntimeView,
+        protected: impl Iterator<Item = impl AsRef<str>>,
+    ) -> Vec<Ipv4Net> {
+        if state.phase != MeshPhase::Connected || state.interface.is_empty() {
+            return self.installed.clone();
+        }
+        let portal = &profile.easytier.vpn_portal;
+        let occupied = protected
+            .filter_map(|s| s.as_ref().parse::<ipnet::Ipv4Net>().ok())
+            .chain(
+                state
+                    .routes
+                    .iter()
+                    .chain(&profile.advertised_subnets)
+                    .chain(portal.enabled.then_some(&portal.client_cidr))
+                    .filter_map(|s| s.parse().ok()),
+            )
+            .filter(|n| n.prefix_len() != 0)
+            .collect::<Vec<_>>();
+        let conflicts = |net: &Ipv4Net| {
+            occupied
+                .iter()
+                .any(|n| n.contains(&net.network()) || net.contains(&n.network()))
+        };
+        let mut accepted = BTreeSet::new();
+        for raw in state
+            .peers
+            .iter()
+            .filter(|p| p.online)
+            .flat_map(|p| &p.subnets)
+        {
+            let Ok(ipnet::IpNet::V4(net)) = super::coexist::safe_network(raw) else {
+                continue;
+            };
+            let ip = net.network();
+            if ip.octets()[0] == 0
+                || ip.octets()[0] >= 224
+                || ip.is_loopback()
+                || net.contains(&std::net::Ipv4Addr::new(169, 254, 0, 0))
+                || ip.is_link_local()
+                || conflicts(&net)
+            {
+                continue;
+            }
+            accepted.insert(net);
+            if accepted.len() > MAX_AUTO_SUBNETS {
+                accepted.pop_last();
+            }
+        }
+        // Only debounce missing advertisements. New conflicts and the route
+        // limit take precedence even while an existing peer is reconnecting.
+        for &net in &self.installed {
+            if accepted.contains(&net) || conflicts(&net) || accepted.len() == MAX_AUTO_SUBNETS {
+                self.missing.remove(&net);
+                continue;
+            }
+            let misses = self.missing.entry(net).or_default();
+            *misses = misses.saturating_add(1);
+            if *misses < WITHDRAW_AFTER_MISSES {
+                accepted.insert(net);
+            }
+        }
+        accepted.into_iter().collect()
+    }
+
+    fn replace(&mut self, desired: Vec<Ipv4Net>, now: Instant) {
+        self.pending_withdrawals
+            .retain(|net, until| *until > now && desired.binary_search(net).is_err());
+        for &old in &self.installed {
+            if desired.binary_search(&old).is_err() {
+                self.pending_withdrawals.insert(old, now + WITHDRAWAL_GRACE);
+                self.missing.remove(&old);
+            }
+        }
+        self.installed = desired;
+    }
+
+    /// EasyTier acknowledges the configuration before the OS removes its routes.
+    /// Only exact matches are exempt, until disappearance or the fixed deadline.
+    fn filter_withdrawals(&mut self, routes: &mut Vec<String>, now: Instant) {
+        if self.pending_withdrawals.is_empty() {
+            return;
+        }
+        let mut present = BTreeSet::new();
+        routes.retain(|route| {
+            if let Ok(net) = route.parse::<Ipv4Net>()
+                && self
+                    .pending_withdrawals
+                    .get(&net.trunc())
+                    .is_some_and(|until| *until > now)
+            {
+                present.insert(net.trunc());
+                return false;
+            }
+            true
+        });
+        self.pending_withdrawals
+            .retain(|net, _| present.contains(net));
+    }
+
+    async fn reconcile(
+        &mut self,
+        profile: &MeshProfile,
+        state: &mut MeshRuntimeView,
+        protected: impl Iterator<Item = impl AsRef<str>>,
+        apply: impl AsyncFnOnce(&[Ipv4Net]) -> Result<()>,
+    ) {
+        let desired = self.desired(profile, state, protected);
+        if desired != self.installed {
+            if apply(&desired).await.is_ok() {
+                self.replace(desired, Instant::now());
+            } else {
+                let warning = "EasyTier 远端子网更新失败，已保留原路由并将自动重试";
+                match &mut state.warning {
+                    Some(previous) => previous.push_str(&format!("；{warning}")),
+                    None => state.warning = Some(warning.into()),
+                }
+            }
+        }
+        state
+            .routes
+            .extend(self.installed.iter().map(ToString::to_string));
+    }
 }
 
 /// Keep manual mode enabled even for an empty set: native automatic routing
@@ -877,7 +977,7 @@ pub struct Backend {
     magic_dns: Option<super::easytier_dns::MagicDnsServer>,
     magic_dns_failed: bool,
     ipv6_routes_installed: parking_lot::Mutex<bool>,
-    discovered_subnets: Vec<ipnet::Ipv4Net>,
+    auto_subnets: AutoSubnets,
     started: std::time::Instant,
     observation: Arc<parking_lot::Mutex<StartupObservation>>,
     _events: Option<tokio_util::task::AbortOnDropHandle<()>>,
@@ -1028,7 +1128,7 @@ impl Backend {
             magic_dns: None,
             magic_dns_failed: false,
             ipv6_routes_installed: parking_lot::Mutex::new(false),
-            discovered_subnets: Vec::new(),
+            auto_subnets: AutoSubnets::default(),
             started: std::time::Instant::now(),
             observation,
             _events: events,
@@ -1216,7 +1316,7 @@ impl Backend {
             magic_dns: None,
             magic_dns_failed: false,
             ipv6_routes_installed: parking_lot::Mutex::new(false),
-            discovered_subnets: Vec::new(),
+            auto_subnets: AutoSubnets::default(),
             started: std::time::Instant::now(),
             observation: Arc::new(parking_lot::Mutex::new(StartupObservation::default())),
             _events: None,
@@ -1246,7 +1346,7 @@ impl Backend {
         self._events.take();
         *self.observation.lock() = StartupObservation::default();
         *self.ipv6_routes_installed.lock() = false;
-        self.discovered_subnets.clear();
+        self.auto_subnets.replace(Vec::new(), Instant::now());
         if let BackendRuntime::ConfigServer {
             services_addresses, ..
         } = &mut self.runtime
@@ -1430,47 +1530,38 @@ impl Backend {
         Ok(())
     }
 
-    /// Return withdrawn routes so the worker can discard stale entries from
-    /// the OS snapshot it collected immediately before applying this patch.
     pub(super) async fn reconcile_subnets<'a>(
         &mut self,
         state: &mut MeshRuntimeView,
         protected: impl Iterator<Item = &'a String>,
-    ) -> Result<Vec<ipnet::Ipv4Net>> {
+    ) {
         if !self.profile.easytier.auto_remote_subnets {
-            return Ok(Vec::new());
+            return;
         }
         let Some(instance) = self.active_instance() else {
-            self.discovered_subnets.clear();
-            return Ok(Vec::new());
+            return;
         };
-        // Managed configurations may advertise LANs that are not in the local form.
         let mut local = Vec::new();
         if self.profile.easytier.config_server.enabled
             && let Some(cfg) = instance.toml_config()
         {
-            local.extend(cfg.get_proxy_cidrs().iter().map(|p| p.cidr.to_string()));
-            if let Some(portal) = cfg.get_vpn_portal_config() {
-                local.extend(portal.clients.iter().map(|c| c.virtual_ip.to_string()));
-            }
+            local = managed_local_subnets(&cfg);
         }
         let protected = protected
             .map(|s| s.as_str())
             .chain(local.iter().map(String::as_str));
-        let desired = discover_remote_subnets(&self.profile, state, protected);
-        let mut withdrawn = Vec::new();
-        if desired != self.discovered_subnets {
-            easytier_core::management::apply_config_patch(&instance, subnet_patch(&desired)?, None)
-                .await
-                .map_err(|_| {
-                    Error::other("EasyTier 自动更新远端子网失败，请重新连接或切换为使用配置")
-                })?;
-            withdrawn = replace_discovered_subnets(&mut self.discovered_subnets, desired);
-        }
-        state
-            .routes
-            .extend(self.discovered_subnets.iter().map(ToString::to_string));
-        Ok(withdrawn)
+        self.auto_subnets
+            .reconcile(&self.profile, state, protected, async |nets| {
+                easytier_core::management::apply_config_patch(&instance, subnet_patch(nets)?, None)
+                    .await
+                    .map(|_| ())
+                    .map_err(|_| Error::other("EasyTier 远端子网更新失败"))
+            })
+            .await;
+    }
+
+    pub(super) fn filter_withdrawals(&mut self, routes: &mut Vec<String>) {
+        self.auto_subnets.filter_withdrawals(routes, Instant::now());
     }
 
     pub async fn shutdown(&mut self) {
@@ -2172,7 +2263,11 @@ mod tests {
             ..Default::default()
         };
         let discover = |state: &MeshRuntimeView| {
-            discover_remote_subnets(&profile, state, ["10.8.1.0/24", "10.9.0.0/24"].into_iter())
+            AutoSubnets::default().desired(
+                &profile,
+                state,
+                ["10.8.1.0/24", "10.9.0.0/24"].into_iter(),
+            )
         };
         assert_eq!(
             discover(&state)
@@ -2203,7 +2298,7 @@ mod tests {
             ..Default::default()
         };
         let discover = |state: &MeshRuntimeView| {
-            discover_remote_subnets(&profile, state, std::iter::empty::<&str>())
+            AutoSubnets::default().desired(&profile, state, std::iter::empty::<&str>())
         };
         let first = discover(&state);
         assert_eq!(first.len(), 128);
@@ -2215,12 +2310,190 @@ mod tests {
     }
 
     #[test]
+    fn auto_subnets_debounce_only_missing_advertisements() {
+        let profile = MeshProfile::default();
+        let mut tracking = AutoSubnets::default();
+        let a = "192.0.2.0/24".parse::<Ipv4Net>().unwrap();
+        let b = "198.51.100.0/24".parse::<Ipv4Net>().unwrap();
+        let mut state = MeshRuntimeView {
+            phase: MeshPhase::Connected,
+            interface: "test0".into(),
+            peers: vec![MeshPeer {
+                online: true,
+                subnets: vec![a.to_string()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut tick = |view: &MeshRuntimeView, protected: &str| {
+            let next = tracking.desired(&profile, view, [protected].into_iter());
+            tracking.replace(next, Instant::now());
+            tracking.installed.clone()
+        };
+        assert_eq!(tick(&state, "0.0.0.0/0"), [a]);
+        state.peers[0].online = false;
+        assert_eq!(tick(&state, ""), [a]);
+        assert_eq!(tick(&state, ""), [a]);
+        state.peers[0].online = true;
+        assert_eq!(tick(&state, ""), [a]);
+        state.peers[0].subnets = vec![b.to_string()];
+        assert_eq!(tick(&state, ""), [a, b]);
+        assert_eq!(tick(&state, ""), [a, b]);
+        assert_eq!(tick(&state, ""), [b]);
+        assert!(tick(&state, "198.51.100.128/25").is_empty());
+    }
+
+    #[test]
+    fn auto_subnets_withdrawals_expire_or_end_on_disappearance_and_readmission() {
+        let mut tracking = AutoSubnets::default();
+        let now = Instant::now();
+        let subnet = "192.0.2.0/24".parse::<Ipv4Net>().unwrap();
+        let observe = |tracking: &mut AutoSubnets, seconds| {
+            let mut os = vec![
+                subnet.to_string(),
+                "192.0.2.5/32".into(),
+                "0.0.0.0/0".into(),
+            ];
+            tracking.filter_withdrawals(&mut os, now + Duration::from_secs(seconds));
+            assert!(os.contains(&"192.0.2.5/32".into()) && os.contains(&"0.0.0.0/0".into()));
+            os.contains(&subnet.to_string())
+        };
+        tracking.replace(vec![subnet], now);
+        tracking.replace(Vec::new(), now);
+        assert!(!observe(&mut tracking, 0));
+        assert!(!observe(&mut tracking, 8));
+        assert!(observe(&mut tracking, 10));
+        tracking.replace(vec![subnet], now);
+        tracking.replace(Vec::new(), now);
+        tracking.filter_withdrawals(&mut Vec::new(), now);
+        assert!(observe(&mut tracking, 2));
+        tracking.replace(vec![subnet], now);
+        tracking.replace(Vec::new(), now);
+        tracking.replace(vec![subnet], now);
+        assert!(observe(&mut tracking, 2));
+    }
+
+    #[test]
+    fn auto_subnets_new_advertisements_do_not_exceed_the_limit_during_debounce() {
+        let profile = MeshProfile::default();
+        let mut tracking = AutoSubnets::default();
+        let old = "203.0.113.0/24".parse().unwrap();
+        tracking.replace(vec![old], Instant::now());
+        let state = MeshRuntimeView {
+            phase: MeshPhase::Connected,
+            interface: "test0".into(),
+            peers: vec![MeshPeer {
+                online: true,
+                subnets: (1..=128).map(|i| format!("192.0.2.{i}/32")).collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let next = tracking.desired(&profile, &state, std::iter::empty::<&str>());
+        assert_eq!(next.len(), 128);
+        assert!(!next.contains(&old));
+    }
+
+    #[tokio::test]
+    async fn auto_subnets_skip_unready_instances_and_retry_failed_updates() {
+        let profile = MeshProfile::default();
+        let mut tracking = AutoSubnets::default();
+        let old = "192.0.2.0/24".parse().unwrap();
+        tracking.replace(vec![old], Instant::now());
+        let mut state = MeshRuntimeView {
+            phase: MeshPhase::Starting,
+            interface: "test0".into(),
+            peers: vec![MeshPeer {
+                online: true,
+                subnets: vec!["203.0.113.0/24".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for (phase, interface) in [(MeshPhase::Starting, "test0"), (MeshPhase::Connected, "")] {
+            state.phase = phase;
+            state.interface = interface.into();
+            state.routes.clear();
+            tracking
+                .reconcile(
+                    &profile,
+                    &mut state,
+                    std::iter::empty::<&str>(),
+                    async |_| panic!("unready instance"),
+                )
+                .await;
+            assert_eq!(state.routes, ["192.0.2.0/24"]);
+        }
+        state.interface = "test0".into();
+        state.routes.clear();
+        state.warning = Some("原有提示".into());
+        tracking
+            .reconcile(
+                &profile,
+                &mut state,
+                ["192.0.2.0/24"].into_iter(),
+                async |_| Err(Error::other("模拟失败")),
+            )
+            .await;
+        assert_eq!(state.routes, ["192.0.2.0/24"]);
+        assert!(
+            state
+                .warning
+                .as_deref()
+                .is_some_and(|s| s.contains("原有提示") && s.contains("重试"))
+        );
+        assert!(tracking.pending_withdrawals.is_empty());
+        state.routes.clear();
+        state.warning = None;
+        tracking
+            .reconcile(
+                &profile,
+                &mut state,
+                ["192.0.2.0/24"].into_iter(),
+                async |_| Ok(()),
+            )
+            .await;
+        assert_eq!(state.routes, ["203.0.113.0/24"]);
+        assert!(state.warning.is_none());
+        assert!(tracking.pending_withdrawals.contains_key(&old));
+    }
+
+    #[test]
+    fn managed_subnets_include_remapped_networks_and_only_enabled_portals() {
+        let cfg = TomlConfigLoader::default();
+        cfg.add_proxy_cidr(
+            "192.0.2.0/24".parse().unwrap(),
+            Some("198.51.100.0/24".parse().unwrap()),
+        )
+        .unwrap();
+        for enabled in [Some(false), Some(true), None] {
+            cfg.set_vpn_portal_config(easytier_core::config::toml::VpnPortalConfig {
+                enabled,
+                wireguard_listen: "127.0.0.1:51820".parse().unwrap(),
+                wireguard_private_key: None,
+                clients: vec![easytier_core::config::toml::VpnPortalClientConfig {
+                    name: "fixture".into(),
+                    virtual_ip: "203.0.113.1/24".parse().unwrap(),
+                    groups: vec![],
+                }],
+            });
+            let protected = managed_local_subnets(&cfg);
+            assert!(protected.contains(&"192.0.2.0/24".into()));
+            assert!(protected.contains(&"198.51.100.0/24".into()));
+            assert_eq!(
+                protected.contains(&"203.0.113.1/24".into()),
+                enabled != Some(false)
+            );
+        }
+    }
+
+    #[test]
     fn subnet_updates_replace_and_withdraw_routes_without_enabling_native_auto() {
         use easytier::proto::api::config::ConfigPatchAction;
         let a = "192.0.2.0/24".parse::<ipnet::Ipv4Net>().unwrap();
         let b = "198.51.100.0/24".parse::<ipnet::Ipv4Net>().unwrap();
         let c = "203.0.113.0/24".parse::<ipnet::Ipv4Net>().unwrap();
-        let mut installed = Vec::new();
+        let mut tracking = AutoSubnets::default();
         for (desired, removed) in [
             (vec![a, b], vec![]),
             (vec![b, c], vec![a]),
@@ -2234,9 +2507,18 @@ mod tests {
                 assert_eq!(route.action, ConfigPatchAction::Add as i32);
                 assert_eq!(route.cidr.as_ref().unwrap().to_string(), net.to_string());
             }
-            let withdrawn = replace_discovered_subnets(&mut installed, desired.clone());
-            assert_eq!(withdrawn, removed);
-            assert_eq!(installed, desired);
+            let now = Instant::now();
+            tracking.replace(desired.clone(), now);
+            assert_eq!(
+                tracking
+                    .pending_withdrawals
+                    .keys()
+                    .copied()
+                    .collect::<Vec<_>>(),
+                removed
+            );
+            tracking.filter_withdrawals(&mut Vec::new(), now);
+            assert_eq!(tracking.installed, desired);
         }
     }
 
