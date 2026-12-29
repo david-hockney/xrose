@@ -1479,8 +1479,16 @@ fn node_outbound(
                 }
                 Protocol::Socks | Protocol::Http => {
                     if flat {
-                        if let Some(pass) = &cred.password {
-                            server["user"] = json!(cred.username.as_deref().unwrap_or_default());
+                        let user = cred.username.as_deref().unwrap_or_default();
+                        let pass = cred.password.as_deref().unwrap_or_default();
+                        if !user.is_empty() || !pass.is_empty() {
+                            if user.is_empty() {
+                                warnings.push(format!(
+                                    "节点“{}”未填写用户名，Xray 将忽略代理认证，请填写用户名或清空密码",
+                                    node.name
+                                ));
+                            }
+                            server["user"] = json!(user);
                             server["pass"] = json!(pass);
                         }
                     } else {
@@ -3313,6 +3321,35 @@ mod tests {
         let current = node_outbound(&node, None, &mut warnings).unwrap();
         assert!(current["settings"].get("alterId").is_none());
         assert!(warnings.iter().any(|w| w.contains("AlterID")));
+    }
+
+    #[test]
+    fn flat_proxy_auth_preserves_a_username_with_an_empty_password() {
+        for protocol in ["socks", "http"] {
+            let input = json!({"outbounds":[{"protocol":protocol, "settings":{
+                "address":"proxy.example", "port":1080, "user":"fixture", "pass":""
+            }}]});
+            let imported = crate::config_import::prepare(&input.to_string(), None).unwrap();
+            let mut node = imported.parsed.profiles[0].nodes[0].clone();
+            let mut warnings = Vec::new();
+            let out = node_outbound(&node, None, &mut warnings).unwrap();
+            assert_eq!(out["settings"]["user"], "fixture");
+            assert_eq!(out["settings"]["pass"], "");
+            assert!(warnings.is_empty());
+
+            node.credentials.username = None;
+            node.credentials.password = Some(String::new());
+            let out = node_outbound(&node, None, &mut warnings).unwrap();
+            assert!(out["settings"].get("user").is_none());
+            assert!(out["settings"].get("pass").is_none());
+            assert!(warnings.is_empty());
+
+            node.credentials.password = Some("fixture-pass".into());
+            let out = node_outbound(&node, None, &mut warnings).unwrap();
+            assert_eq!(out["settings"]["user"], "");
+            assert_eq!(out["settings"]["pass"], "fixture-pass");
+            assert!(warnings.iter().any(|w| w.contains("用户名")));
+        }
     }
 
     #[test]
