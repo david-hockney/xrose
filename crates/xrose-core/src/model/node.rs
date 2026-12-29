@@ -2282,7 +2282,10 @@ impl NodeDraft {
                 "XUDP 并发数",
             )?,
         };
-        if node.multiplex.max_connections == Some(0) && node.multiplex.xudp_concurrency.is_none() {
+        if node.multiplex.enabled
+            && node.multiplex.max_connections == Some(0)
+            && node.multiplex.xudp_concurrency.is_none()
+        {
             return Err(crate::Error::config(
                 "Mux 最大连接数为 0 时，请设置 XUDP 并发数或将最大连接数留空",
             ));
@@ -2838,6 +2841,20 @@ mod tests {
             tags: "日本, 手动".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn xudp_only_draft_can_be_saved_after_disabling_multiplexing() {
+        let mut draft = vless_draft();
+        draft.mux_enabled = true;
+        draft.mux_max_connections = "0".into();
+        draft.mux_xudp_concurrency = "9".into();
+        let node = draft.into_node(CoreKind::Xray).unwrap();
+        let mut edited = NodeDraft::from(&node);
+        edited.mux_xudp_concurrency.clear();
+        assert!(edited.into_node(CoreKind::Xray).is_err());
+        edited.mux_enabled = false;
+        assert!(!edited.into_node(CoreKind::Xray).unwrap().multiplex.enabled);
     }
 
     #[test]
