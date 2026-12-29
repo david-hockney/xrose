@@ -1710,6 +1710,7 @@ impl AppView {
                         .disabled(busy)
                         .on_change(cx.listener(|this, index: &usize, _, cx| {
                             this.mesh_form.easytier.auto_remote_subnets = *index == 1;
+                            this.mesh_form.error = None;
                             cx.notify();
                         })),
                     ))
