@@ -617,19 +617,46 @@ async fn version_output(binary: &Path) -> Option<String> {
     (code == 0).then_some(text)
 }
 
+/// Xray capability gates use the numeric release date, even for custom builds.
+pub fn parse_xray_version(version: &str) -> Option<semver::Version> {
+    let version = version.trim().trim_start_matches(['v', 'V']);
+    let release = version.split(['-', '+']).next()?;
+    let mut parts = release.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    parts
+        .next()
+        .is_none()
+        .then(|| semver::Version::new(major, minor, patch))
+}
+
+struct CachedXrayVersion {
+    path: PathBuf,
+    length: u64,
+    modified: std::time::SystemTime,
+    version: semver::Version,
+}
+
 /// Share a single version probe across a batch of latency checks. A new path,
 /// size or modification date invalidates the result when the core is replaced.
 pub(crate) async fn xray_version(binary: &Path) -> Option<semver::Version> {
-    struct Cached {
-        path: PathBuf,
-        length: u64,
-        modified: std::time::SystemTime,
-        version: semver::Version,
-    }
-    static CACHE: tokio::sync::Mutex<Option<Cached>> = tokio::sync::Mutex::const_new(None);
-    let stat = tokio::fs::metadata(binary).await.ok()?;
+    static CACHE: tokio::sync::Mutex<Option<CachedXrayVersion>> =
+        tokio::sync::Mutex::const_new(None);
+    cached_xray_version(binary, &CACHE, probe_version(binary)).await
+}
+
+async fn cached_xray_version(
+    binary: &Path,
+    cache: &tokio::sync::Mutex<Option<CachedXrayVersion>>,
+    probe: impl Future<Output = Option<String>>,
+) -> Option<semver::Version> {
+    let mut cache = cache.lock().await;
+    let Ok(stat) = tokio::fs::metadata(binary).await else {
+        *cache = None;
+        return None;
+    };
     let modified = stat.modified().ok();
-    let mut cache = CACHE.lock().await;
     if let Some(entry) = cache.as_ref()
         && entry.path == binary
         && entry.length == stat.len()
@@ -637,9 +664,10 @@ pub(crate) async fn xray_version(binary: &Path) -> Option<semver::Version> {
     {
         return Some(entry.version.clone());
     }
-    let version = semver::Version::parse(&probe_version(binary).await?).ok()?;
+    *cache = None;
+    let version = parse_xray_version(&probe.await?)?;
     if let Some(modified) = modified {
-        *cache = Some(Cached {
+        *cache = Some(CachedXrayVersion {
             path: binary.to_owned(),
             length: stat.len(),
             modified,
@@ -652,7 +680,7 @@ pub(crate) async fn xray_version(binary: &Path) -> Option<semver::Version> {
 /// Extract a release version for update comparison, including legacy output formats.
 pub async fn probe_version(binary: &Path) -> Option<String> {
     let text = version_output(binary).await?;
-    let re = regex::Regex::new(r"(?i)\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.\-]+)?)").ok()?;
+    let re = regex::Regex::new(r"(?i)\bv?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.\-]+)?)").ok()?;
     re.captures(&text).map(|c| c[1].to_string())
 }
 
@@ -714,6 +742,71 @@ mod tests {
         assert_eq!(
             parse_binary_info(CoreKind::SingBox, "sing-box version 1.14.4").architecture,
             None
+        );
+    }
+
+    #[test]
+    fn xray_version_uses_numeric_release_components() {
+        for (raw, (major, minor, patch)) in [
+            ("26.11.9-01", (26, 11, 9)),
+            ("26.02.06", (26, 2, 6)),
+            ("v26.6.27-custom+local", (26, 6, 27)),
+            ("26.12.22", (26, 12, 22)),
+        ] {
+            let v = parse_xray_version(raw).unwrap();
+            assert_eq!(v, semver::Version::new(major, minor, patch));
+        }
+        for invalid in ["", "26.6", "26.x.6", "26.6.7.8"] {
+            assert!(parse_xray_version(invalid).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn xray_version_cache_checks_path_length_and_modification_time() {
+        use std::time::{Duration, SystemTime};
+
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        let cache = tokio::sync::Mutex::new(None);
+        let write = |path: &Path, size, seconds| {
+            let file = fs::File::create(path).unwrap();
+            file.set_len(size).unwrap();
+            file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+                .unwrap();
+        };
+        let probe = |version: &str| std::future::ready(Some(version.to_owned()));
+        let old = semver::Version::new(26, 11, 9);
+        let new = semver::Version::new(26, 12, 22);
+
+        write(&first, 1, 100);
+        assert_eq!(
+            cached_xray_version(&first, &cache, probe("26.11.9-01")).await,
+            Some(old.clone())
+        );
+        assert_eq!(
+            cached_xray_version(&first, &cache, async { panic!("unexpected probe") }).await,
+            Some(old.clone())
+        );
+
+        write(&first, 2, 100);
+        assert_eq!(
+            cached_xray_version(&first, &cache, probe("26.12.22")).await,
+            Some(new.clone())
+        );
+        write(&first, 2, 200);
+        assert_eq!(
+            cached_xray_version(&first, &cache, probe("26.11.9")).await,
+            Some(old)
+        );
+        write(&second, 2, 200);
+        assert_eq!(
+            cached_xray_version(&second, &cache, probe("invalid")).await,
+            None
+        );
+        assert_eq!(
+            cached_xray_version(&second, &cache, probe("26.12.22")).await,
+            Some(new)
         );
     }
 

@@ -660,7 +660,7 @@ fn compile(args: &[String]) -> Result<(), String> {
     if core == CoreKind::Xray {
         ctx.core_version = settings
             .active_version(core)
-            .and_then(|v| v.trim_start_matches('v').parse().ok());
+            .and_then(|v| xrose_core::core::binary::parse_xray_version(v));
     }
     let compiled = adapters::adapter_for(core)
         .compile(&model, &settings, &ctx)

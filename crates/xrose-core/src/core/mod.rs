@@ -365,9 +365,7 @@ impl CoreManager {
         if core == CoreKind::Xray {
             let version = binary::xray_version(&binary).await;
             if uses_native_tun(model, core)
-                && !version
-                    .as_ref()
-                    .is_some_and(|v| *v >= semver::Version::new(26, 6, 27))
+                && !adapters::xray::is_xray_at_least(version.as_ref(), 26, 6, 27)
             {
                 return Err(Error::binary(
                     "Xray 自动 TUN 需要 26.6.27 或更新版本，请在设置中更新内核",

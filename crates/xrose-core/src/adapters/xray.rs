@@ -1293,11 +1293,21 @@ fn compile_xray_chains(
     }
 }
 
-fn is_xray_before(version: Option<&semver::Version>, major: u64, minor: u64, patch: u64) -> bool {
+pub(super) fn is_xray_before(
+    version: Option<&semver::Version>,
+    major: u64,
+    minor: u64,
+    patch: u64,
+) -> bool {
     version.is_some_and(|v| (v.major, v.minor, v.patch) < (major, minor, patch))
 }
 
-fn is_xray_at_least(version: Option<&semver::Version>, major: u64, minor: u64, patch: u64) -> bool {
+pub(crate) fn is_xray_at_least(
+    version: Option<&semver::Version>,
+    major: u64,
+    minor: u64,
+    patch: u64,
+) -> bool {
     version.is_some_and(|v| (v.major, v.minor, v.patch) >= (major, minor, patch))
 }
 
