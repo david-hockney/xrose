@@ -655,8 +655,13 @@ fn compile(args: &[String]) -> Result<(), String> {
         eprintln!("警告：{issue}");
     }
     let paths = service.paths();
-    let ctx = CompileContext::new(&settings, paths.data_dir.clone(), paths.runtime_dir.clone())
+    let mut ctx = CompileContext::new(&settings, paths.data_dir.clone(), paths.runtime_dir.clone())
         .with_host_defaults();
+    if core == CoreKind::Xray {
+        ctx.core_version = settings
+            .active_version(core)
+            .and_then(|v| xrose_core::core::binary::parse_xray_version(v));
+    }
     let compiled = adapters::adapter_for(core)
         .compile(&model, &settings, &ctx)
         .map_err(|e| e.to_string())?;

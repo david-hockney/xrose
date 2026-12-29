@@ -304,10 +304,7 @@ pub(super) fn compile_client(
             .target
             .as_ref()
             .is_some_and(|target| target.provider == crate::mesh::MeshProvider::EasyTier)
-        && ctx
-            .core_version
-            .as_ref()
-            .is_some_and(|version| *version < semver::Version::new(26, 10, 31))
+        && super::xray::is_xray_before(ctx.core_version.as_ref(), 26, 10, 31)
     {
         return Err(Error::config(
             "macOS 上的 EasyTier 系统接管需要 Xray 26.10.31 或更新版本，请更新内核或切换至 sing-box",
@@ -470,7 +467,7 @@ mod tests {
             }
         }
         model.mesh_mode.target.as_mut().unwrap().provider = MeshProvider::EasyTier;
-        ctx.core_version = Some(semver::Version::new(26, 10, 31));
+        ctx.core_version = Some(semver::Version::parse("26.10.31-custom").unwrap());
         assert!(
             super::super::adapter_for(CoreKind::Xray)
                 .compile(&model, &settings, &ctx)

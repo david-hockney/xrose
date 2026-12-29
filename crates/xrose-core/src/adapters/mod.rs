@@ -478,10 +478,20 @@ pub(crate) fn compile_probe(core: CoreKind, node: &crate::model::Node, port: u16
 
 /// Private SOCKS5 listener routed through an ordered concrete hop sequence
 /// `[entry_hop, ..., landing_hop]`.
+#[cfg(test)]
 pub(crate) fn compile_probe_hops(
     core: CoreKind,
     hops: &[crate::model::Node],
     port: u16,
+) -> Result<Value> {
+    compile_versioned_probe_hops(core, hops, port, None)
+}
+
+pub(crate) fn compile_versioned_probe_hops(
+    core: CoreKind,
+    hops: &[crate::model::Node],
+    port: u16,
+    version: Option<&semver::Version>,
 ) -> Result<Value> {
     if hops.is_empty() {
         return Err(crate::Error::config("缺少可测速的节点"));
@@ -493,7 +503,7 @@ pub(crate) fn compile_probe_hops(
     }
     match core {
         CoreKind::SingBox => singbox::compile_probe_hops(hops, port),
-        CoreKind::Xray => xray::compile_probe_hops(hops, port),
+        CoreKind::Xray => xray::compile_probe_hops(hops, port, version),
     }
 }
 

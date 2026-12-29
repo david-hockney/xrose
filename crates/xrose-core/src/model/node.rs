@@ -313,6 +313,7 @@ impl MultiplexProtocol {
 pub struct MultiplexOptions {
     pub enabled: bool,
     pub protocol: MultiplexProtocol,
+    /// An explicit zero requests UDP-only multiplexing; absent uses the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_connections: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2264,10 +2265,7 @@ impl NodeDraft {
         node.multiplex = MultiplexOptions {
             enabled: self.mux_enabled,
             protocol: self.mux_protocol,
-            max_connections: parse_optional_positive_u32(
-                &self.mux_max_connections,
-                "Mux 最大连接数",
-            )?,
+            max_connections: parse_optional_u32(&self.mux_max_connections, "Mux 最大连接数")?,
             min_streams: parse_optional_positive_u32(&self.mux_min_streams, "Mux 最小流数")?,
             max_streams: parse_optional_positive_u32(&self.mux_max_streams, "Mux 最大流数")?,
             padding: self.mux_padding,
@@ -2284,6 +2282,14 @@ impl NodeDraft {
                 "XUDP 并发数",
             )?,
         };
+        if node.multiplex.enabled
+            && node.multiplex.max_connections == Some(0)
+            && node.multiplex.xudp_concurrency.is_none()
+        {
+            return Err(crate::Error::config(
+                "Mux 最大连接数为 0 时，请设置 XUDP 并发数或将最大连接数留空",
+            ));
+        }
         node.fragment = FragmentOptions {
             enabled: self.fragment_enabled,
             packets: none_if_empty(&self.fragment_packets),
@@ -2835,6 +2841,20 @@ mod tests {
             tags: "日本, 手动".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn xudp_only_draft_can_be_saved_after_disabling_multiplexing() {
+        let mut draft = vless_draft();
+        draft.mux_enabled = true;
+        draft.mux_max_connections = "0".into();
+        draft.mux_xudp_concurrency = "9".into();
+        let node = draft.into_node(CoreKind::Xray).unwrap();
+        let mut edited = NodeDraft::from(&node);
+        edited.mux_xudp_concurrency.clear();
+        assert!(edited.into_node(CoreKind::Xray).is_err());
+        edited.mux_enabled = false;
+        assert!(!edited.into_node(CoreKind::Xray).unwrap().multiplex.enabled);
     }
 
     #[test]

@@ -2091,6 +2091,9 @@ fn multiplex_json_for(
             node.name
         ));
     }
+    if mux.max_connections == Some(0) {
+        return None;
+    }
     let mut obj = Map::new();
     obj.insert("enabled".into(), json!(true));
     obj.insert("protocol".into(), json!(mux.protocol.as_str()));
@@ -4484,6 +4487,30 @@ mod tests {
             .find(|r| r["server"] == "cn")
             .unwrap();
         assert!(cn_rule_15.get("ip_is_private").is_none());
+    }
+
+    #[test]
+    fn xudp_only_nodes_do_not_enable_tcp_multiplexing() {
+        for protocol in [Protocol::Vmess, Protocol::Vless] {
+            let mut node = Node::new("测试", protocol, "test.example", 443);
+            node.credentials.uuid = Some("11111111-2222-3333-4444-555555555555".into());
+            node.multiplex = crate::model::MultiplexOptions {
+                enabled: true,
+                max_connections: Some(0),
+                xudp_concurrency: Some(9),
+                max_streams: Some(16),
+                ..Default::default()
+            };
+            let mut warnings = Vec::new();
+            let out = node_outbound(&node, &mut warnings).unwrap();
+            assert_eq!(out["packet_encoding"], "xudp");
+            assert!(out.get("multiplex").is_none());
+            assert!(warnings.iter().any(|w| w.contains("XUDP")));
+            assert!(!warnings.iter().any(|w| w.contains("互斥")));
+            node.multiplex.max_connections = None;
+            let out = node_outbound(&node, &mut Vec::new()).unwrap();
+            assert_eq!(out["multiplex"]["max_streams"], 16);
+        }
     }
 
     #[test]
